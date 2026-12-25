@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Runs a command on a terminal, answers its questions (yes unless ANSWERS says otherwise), and fails unless it asked exactly EXPECTED.
+
+usage: [ANSWERS="1 y"] [EXIT=1] [MEANWHILE=COMMAND] count-questions EXPECTED COMMAND [ARGS..]
+MEANWHILE runs in a shell while the first question waits for its answer.
+"""
+import os, pty, re, select, subprocess, sys, time
+
+PROMPT = re.compile(r"(\[[YyNn]/[YyNn](/d)?\]|\(default=[^)]*\):|to skip|select).{0,40}$")
+
+
+def main():
+    expected, argv = int(sys.argv[1]), sys.argv[2:]
+    answers = os.environ.get("ANSWERS", "").split()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(argv[0], argv)
+    seen, asked, start, deadline = "", [], 0, time.monotonic() + 100
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.4)[0]:
+            try:
+                seen += os.read(fd, 65536).decode(errors="replace")
+            except OSError:
+                break
+            continue
+        tail = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", seen[start:]).rstrip("\r\n ").split("\n")[-1]
+        if PROMPT.search(tail):
+            asked.append(tail.strip())
+            if len(asked) == 1 and os.environ.get("MEANWHILE"):
+                subprocess.run(os.environ["MEANWHILE"], shell=True, stdin=subprocess.DEVNULL, capture_output=True)
+            start = len(seen)
+            os.write(fd, ((answers.pop(0) if answers else "y") + "\n").encode())
+    else:
+        os.kill(pid, 9)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    print(seen)
+    print(f"asked {len(asked)}: {asked}, exit {code}")
+    return 0 if len(asked) == expected and code == int(os.environ.get("EXIT", 0)) else 1
+
+
+sys.exit(main())

@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Breaks things while argh installs an AUR package, and checks what is left behind.
+
+  faults [CASE..]    kill, clone, network, disk, ctrl-c, parallel, database, screen. All of them by default.
+
+Nothing on this machine changes: sudo, pacman, makepkg and gpg are recorded and not run, the AUR is a server on
+127.0.0.1, and every case has its own home folder. After each fault these must hold:
+  - argh ended by itself, without a crash
+  - no command ran as root unless the plan was approved
+  - the same install, run again without the fault, works
+"""
+import concurrent.futures, http.server, io, json, os, pathlib, pty, random, select, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = pathlib.Path(os.environ.get("ARGH", ROOT / "build/argh"))
+SHIMS = ROOT / "scripts/verify/shims"
+
+
+class Aur(http.server.ThreadingHTTPServer):
+    """The AUR with one package base per name. `fault` is asked about every request and may break it."""
+
+    def __init__(self, folder, names):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.folder, self.names, self.fault, self.seen, self.lock = folder, names, None, 0, threading.Lock()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def handle_error(self, *_):
+        pass  # a killed client is what these tests are about
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen += 1
+            fault = self.server.fault and self.server.fault(self.server.seen)
+        if fault == "drop":
+            return self.connection.close()
+        if self.path.startswith("/rpc"):
+            found = [n for n in self.server.names if f"={n}&" in self.path + "&"]
+            body = json.dumps({"version": 5, "type": "multiinfo", "resultcount": len(found), "results": [
+                {"ID": 1, "Name": n, "PackageBase": n, "Version": "1-1", "NumVotes": 1, "Popularity": 1, "LastModified": 1700000000}
+                for n in found]}).encode()
+        else:
+            path = self.server.folder / self.path.split("?")[0].lstrip("/")
+            if not path.is_file():
+                return self.send_error(404)
+            body = path.read_bytes()
+        if fault == "error":
+            return self.send_error(503)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write({"cut": body[: len(body) // 2], "junk": os.urandom(len(body))}.get(fault, body))
+        if fault == "cut":
+            self.connection.close()
+
+    def log_message(self, *_):
+        pass
+
+
+class Machine:
+    """A home folder, a package database and an AUR of its own."""
+
+    def __init__(self, names=("foo",)):
+        self.home = pathlib.Path(tempfile.mkdtemp(prefix="argghh-verify-faults-"))
+        self.log = self.home / "log"
+        self.log.touch()
+        for name in names:
+            work = self.home / "work" / name
+            work.mkdir(parents=True)
+            (work / "PKGBUILD").write_text(f"pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\npackage() {{ :; }}\n")
+            (work / ".SRCINFO").write_text(f"pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n")
+            for line in ("init -q -b master", "add -A", "-c user.name=t -c user.email=t@t commit -q -m x"):
+                subprocess.run(["git", "-C", work, *line.split()], check=True, capture_output=True)
+            bare = self.home / "aur" / f"{name}.git"
+            subprocess.run(["git", "clone", "-q", "--bare", work, bare], check=True, capture_output=True)
+            subprocess.run(["git", "-C", bare, "update-server-info"], check=True, capture_output=True)
+        self.aur = Aur(self.home / "aur", names)
+        self.db = self.home / "db"
+        (self.db / "local").mkdir(parents=True)
+        (self.db / "sync").mkdir()
+        self.write_database()
+        (self.home / "pacman.conf").write_text(f"[options]\nDBPath = {self.db}\nArchitecture = x86_64\n[main]\nServer = file:///nowhere\n")
+        self.shims = self.home / "shims"
+        shutil.copytree(SHIMS, self.shims)
+        # sudo runs pacman, so that a test can put its own in place.
+        (self.shims / "sudo").write_text('#!/bin/sh\necho "ROOT $*" >>"$VERIFY_LOG"\nexec "$@"\n')
+        (self.shims / "bsdtar").write_text('#!/bin/sh\necho "pkgname = foo"\necho "pkgver = 1-1"\n')
+        (self.shims / "bsdtar").chmod(0o755)
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("XDG_") and k not in ("AURDEST", "PACMAN_AUTH", "SUDO_USER")},
+                    "HOME": str(self.home), "VERIFY_LOG": str(self.log), "PATH": f"{self.shims}:{os.environ['PATH']}", "PAGER": "cat", "TERM": "dumb"}
+
+    def write_database(self, version="1-1"):
+        with tarfile.open(self.db / "sync/main.db", "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+            for i in range(40):
+                desc = f"%NAME%\npkg{i}\n\n%VERSION%\n{version}\n\n%DESC%\nNumber {i}\n\n".encode()
+                entry = tarfile.TarInfo(f"pkg{i}-{version}/desc")
+                entry.size = len(desc)
+                tar.addfile(entry, io.BytesIO(desc))
+
+    def argv(self, *words):
+        site = f"http://127.0.0.1:{self.aur.server_address[1]}"
+        tools = [w for n in ("sudo", "pacman", "makepkg", "gpg") for w in (f"--{n}", str(self.shims / n))]
+        return [str(BIN), *words, "--aururl", site, "--config", str(self.home / "pacman.conf"), *tools]
+
+    def start(self, *words, **options):
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": self.env, "cwd": self.home, **options}
+        return subprocess.Popen(self.argv(*words), **options)
+
+    def run(self, *words, answer=None, **options):
+        process = self.start(*words, **({"stdin": subprocess.PIPE} if answer is not None else {}), **options)
+        out, _ = process.communicate(answer.encode() if answer is not None else None, timeout=40)
+        return process.returncode, (out or b"").decode(errors="replace")
+
+    def commands(self):
+        lines = self.log.read_text().splitlines()
+        self.log.write_text("")
+        return lines
+
+    def works_again(self):
+        """The same install without a fault. Answers what is wrong, or nothing."""
+        self.aur.fault = None
+        self.commands()
+        code, out = self.run("-S", "--noconfirm", "foo")
+        ran = [c for c in self.commands() if c.startswith("ROOT") and " -U " in c and "foo-1-1" in c]
+        return "" if code == 0 and len(ran) == 1 else f"the next run failed with {code}: {out[-600:]}"
+
+    def close(self):
+        self.aur.shutdown()
+        self.aur.server_close()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def crashed(code, out):
+    return f"crashed with {code}: {out[-500:]}" if code == 101 or code < 0 or "blood trap" in out or "blood failure" in out else ""
+
+
+def kill(at):
+    """Killed at any moment of an install."""
+    m = Machine()
+    process = m.start("-S", "--noconfirm", "foo", start_new_session=True)
+    time.sleep(at)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.communicate()
+    problem = m.works_again()
+    if ".lock': File exists" in problem:
+        problem = ""  # A killed git leaves its lock now and then. It names the file, and only the user can know no other git is running.
+    m.close()
+    return problem
+
+
+def clone(kind):
+    """What a killed git clone leaves, and a folder of the user's that only looks like it."""
+    m = Machine()
+    folder = m.home / ".cache/argh/foo"
+    folder.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", folder], check=True)
+    if kind == "unfinished":
+        problem = m.works_again()
+    else:
+        (folder / "notes").write_text("mine")
+        code, out = m.run("-S", "--noconfirm", "foo")
+        problem = crashed(code, out) or ("" if (folder / "notes").exists() else "deleted a file of the user's")
+    m.close()
+    return problem
+
+
+def network(kind, at):
+    """The server fails from one request on, for a while or for good."""
+    m = Machine()
+    m.aur.fault = lambda n: kind if n >= at else None
+    code, out = m.run("-S", "--noconfirm", "foo")
+    ran = m.commands()
+    problem = crashed(code, out)
+    if not problem and m.aur.seen >= at and code == 0 and not any(" -U " in c for c in ran):
+        problem = "reported success without installing"
+    if not problem and code != 0 and any(c.startswith("ROOT") for c in ran):
+        problem = f"ran as root although it failed: {ran}"
+    problem = problem or m.works_again()
+    m.close()
+    return problem
+
+
+def disk(size):
+    """No space left in the home folder."""
+    m = Machine()
+    (m.home / ".cache").mkdir()
+    probe = subprocess.run(["unshare", "-rm", "true"], capture_output=True)
+    if probe.returncode != 0:
+        m.close()
+        return "SKIP this kernel or container does not allow a private mount"
+    inner = ["unshare", "-rm", "sh", "-c", f'mount -t tmpfs -o size={size}k none "$HOME/.cache" && exec unshare -U --map-user=1000 --map-group=1000 "$@"', "sh"]
+    done = subprocess.run([*inner, *m.argv("-S", "--noconfirm", "foo")], env=m.env, cwd=m.home, capture_output=True, stdin=subprocess.DEVNULL, timeout=40)
+    out = (done.stdout + done.stderr).decode(errors="replace")
+    ran = m.commands()
+    problem = crashed(done.returncode, out)
+    if not problem and done.returncode == 0 and not any(" -U " in c for c in ran):
+        problem = f"reported success without installing: {out[-300:]}"
+    problem = problem or m.works_again()
+    m.close()
+    return problem
+
+
+def ctrl_c(where):
+    """Ctrl-C on the terminal while a program that argh started is running."""
+    m = Machine()
+    real = (m.shims / where).read_text().split("\n", 1)[1]
+    condition = '" -U "' if where == "pacman" else '" --noprepare "'
+    (m.shims / where).write_text(f'#!/bin/sh\ncase " $* " in *{condition}*) echo STARTED; echo started >>"$VERIFY_LOG"; sleep 20;; esac\n{real}')
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(m.home)
+        argv = m.argv("-S", "--noconfirm", "foo")
+        os.execve(argv[0], argv, m.env)
+    seen, sent, deadline = "", False, time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                seen += os.read(fd, 65536).decode(errors="replace")
+            except OSError:
+                break
+        if "STARTED" in seen and not sent:
+            os.write(fd, b"\x03")
+            sent = True
+    else:
+        os.kill(pid, signal.SIGKILL)
+    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    os.close(fd)
+    ran = m.commands()
+    after = ran[ran.index("started") + 1:] if "started" in ran else ["never started"]
+    problem = "" if sent else f"never got that far: {seen[-300:]}"
+    if not problem and status in (0, -9, 101):
+        problem = f"ended with {status}"
+    if not problem and any(c.startswith("ROOT") for c in after):
+        problem = f"went on after Ctrl-C: {after}"
+    (m.shims / where).write_text("#!/bin/sh\n" + real)
+    problem = problem or m.works_again()
+    m.close()
+    return problem
+
+
+def parallel(names):
+    """Two installs at once in the same home folder."""
+    m = Machine(("foo", "bar"))
+    running = [m.start("-S", "--noconfirm", n) for n in names]
+    problem = ""
+    for process in running:
+        out = process.communicate(timeout=40)[0].decode(errors="replace")
+        problem = problem or crashed(process.returncode, out)
+        if not problem and names[0] != names[1] and process.returncode != 0:
+            problem = f"one of two different installs failed: {out[-400:]}"
+    problem = problem or m.works_again()
+    m.close()
+    return problem
+
+
+def database(kind):
+    """The package databases are damaged, vanish, or change after the plan was approved."""
+    m = Machine()
+    db = m.db / "sync/main.db"
+    if kind == "cut":
+        db.write_bytes(db.read_bytes()[:-60])
+    elif kind == "index":
+        m.run("-Ss", "--repo", "pkg")
+        for index in (m.home / ".cache/argh/.index").iterdir():
+            body = bytearray(index.read_bytes())
+            for at in random.sample(range(96, len(body)), 200):
+                body[at] = random.randrange(256)
+            index.write_bytes(body)
+        results = [m.run("-Ss", "--repo", "pkg"), m.run("-Si", "--repo", "pkg7"), m.run("-Qu", "--repo")]
+        problem = next(filter(None, (crashed(*r) for r in results)), "") or m.works_again()
+        code, out = m.run("-Ss", "--repo", "pkg7")
+        m.close()
+        return problem or ("" if "main/pkg7 1-1" in out else f"the index was not repaired: {out}")
+    elif kind == "changed":
+        real = (m.shims / "makepkg").read_text().split("\n", 1)[1]
+        (m.shims / "makepkg").write_text(f'#!/bin/sh\necho x >>"{db}.new"; cat "{db}" >"{db}.new"; mv "{db}.new" "{db}"\n{real}')
+        code, out = m.run("-S", "foo", "pkg3", answer="y\n")
+        silent = [c for c in m.commands() if c.startswith("ROOT") and " -S " in c and "--noconfirm" in c]
+        m.close()
+        return f"installed silently from a database that changed after the approval: {silent}" if silent else crashed(code, out)
+    code, out = m.run("-S", "--noconfirm", "foo")
+    ran = [c for c in m.commands() if c.startswith("ROOT")]
+    problem = crashed(code, out) or ("" if code != 0 and not ran else f"went on with a damaged database: {ran}")
+    m.write_database()
+    problem = problem or m.works_again()
+    m.close()
+    return problem
+
+
+def screen(kind):
+    """The plan can't be shown, or nobody answers."""
+    m = Machine()
+    if kind == "full":
+        with open("/dev/full", "w") as full:
+            code, out = m.run("-S", "foo", answer="y\n", stdout=full, stderr=subprocess.DEVNULL)
+    elif kind == "closed":
+        code, out = m.run("-S", "foo")
+    else:
+        code, out = m.run("-S", "foo", answer="n\n")
+    ran = [c for c in m.commands() if c.startswith("ROOT") or c.startswith("makepkg")]
+    problem = crashed(code, out) or ("" if code != 0 and not ran else f"exit status {code}, ran {ran}") or m.works_again()
+    m.close()
+    return problem
+
+
+CASES = {
+    "kill": [(kill, (i * 0.02,)) for i in range(26)],
+    "clone": [(clone, (kind,)) for kind in ("unfinished", "mine")],
+    "network": [(network, (kind, at)) for kind in ("drop", "error", "cut", "junk") for at in (1, 2, 3, 5)],
+    "disk": [(disk, (size,)) for size in (4, 32, 64, 128, 256)],
+    "ctrl-c": [(ctrl_c, (where,)) for where in ("pacman", "makepkg")],
+    "parallel": [(parallel, (("foo", "foo"),)), (parallel, (("foo", "bar"),)), (parallel, (("bar", "foo"),))],
+    "database": [(database, (kind,)) for kind in ("cut", "index", "changed")],
+    "screen": [(screen, (kind,)) for kind in ("full", "closed", "no")],
+}
+
+
+def main():
+    if any(name not in CASES for name in sys.argv[1:]):
+        print(__doc__)
+        return 2
+    jobs = [(name, f, arguments) for name in (sys.argv[1:] or CASES) for f, arguments in CASES[name]]
+    bad = 0
+    with concurrent.futures.ProcessPoolExecutor(max(2, os.cpu_count() // 3)) as pool:
+        for (name, _, arguments), done in [(j, pool.submit(j[1], *j[2])) for j in jobs]:
+            try:
+                problem = done.result(timeout=120)
+            except Exception as error:
+                problem = f"the check itself failed: {error!r}"
+            label = f"{name} {' '.join(str(a) for a in arguments)}"
+            if problem.startswith("SKIP"):
+                print(f"??? {label}: not checked, {problem[5:]}")
+            elif problem:
+                bad += 1
+                print(f"FAIL {label}: {problem}")
+            else:
+                print(f"ok   {label}")
+    print(f"{len(jobs) - bad} of {len(jobs)} faults left everything in order")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

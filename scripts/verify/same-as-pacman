@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Checks that argh's local answers are pacman's to the byte: output, errors and exit status.
+
+  same-as-pacman [ARGH]      default build/argh. Read-only, needs pacman, no network.
+
+Runs on this machine's databases, then on small made-up ones that are damaged in different ways.
+"own" means argh answered by itself, "pacman" that it handed the command over.
+"""
+import concurrent.futures, itertools, os, pathlib, pty, random, shutil, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build/argh").resolve()
+PACMAN = shutil.which("pacman")
+work = pathlib.Path(tempfile.mkdtemp(prefix="argh-same-"))
+(work / "bin").mkdir()
+(work / "bin/pacman").write_text(f'#!/bin/sh\n[ -z "$MARK" ] || : > "$MARK"\nexec {PACMAN} "$@"\n')
+(work / "bin/pacman").chmod(0o755)
+BASE = {**os.environ, "PATH": f"{work}/bin:{os.environ['PATH']}", "XDG_CONFIG_HOME": f"{work}/config", "XDG_CACHE_HOME": f"{work}/cache",
+        "LANG": "en_US.UTF-8", "LC_ALL": "", "LANGUAGE": ""}
+
+installed = subprocess.run([PACMAN, "-Qq"], capture_output=True, text=True).stdout.split()
+repos = [l[1:-1] for l in open("/etc/pacman.conf").read().splitlines() if l.startswith("[") and l != "[options]"]
+some = installed[:: max(1, len(installed) // 40)]
+
+# The shim's shell without an installed locale, and argh as root.
+NOISE = (b"/bin/sh: warning: setlocale", b" -> Avoid running argh as root")
+
+CASES = []
+for picks in itertools.chain.from_iterable(itertools.combinations(["-e", "-d", "-m", "-n", "-t", "-tt", "-q", "-l"], n) for n in range(4)):
+    CASES.append(["-Q", *picks])
+    CASES.append(["-Q", *picks, *some[:12]])
+CASES += [["-Ql", p] for p in some] + [["-Qlq", p] for p in some[:5]]
+CASES += [["-Q", *w] for w in (["bash", "nosuchpackage"], ["local/bash"], ["sh"], ["bash", "bash"], ["glibc>1"], ["-g"], ["-i", "bash"], ["-u"], ["--color", "always"],
+          ["--color", "never", "-e"], ["--color", "sometimes"], ["-l", "--color", "always", "bash"], ["-e", "--noconfirm"], ["-v"], ["-q", "-q"])]
+CASES += [["-Qo", *w] for w in (["/usr/bin/bash"], ["bash"], ["/usr/bin"], ["/usr/bin/"], ["/bin/sh"], ["/bin"], ["/bin/"], ["/usr/lib/libc.so.6", "/etc/passwd"], ["/nope"], ["nope"],
+          ["/usr/bin/bash/"], ["/"], ["."], ["/usr/bin/.."], ["/usr/../usr/bin/env"], ["/usr//bin//env"], ["/etc/hostname"], ["/home"], [""], [], ["/usr/share/man/"], ["/usr/bin/bash", "/nope"])]
+CASES += [["-Qoq", "/usr/bin/bash"], ["-Qo", "--color", "always", "bash"], ["-Qoe", "bash"], ["-Qol", "bash"]]
+# Always with a repository: without one argh downloads the AUR's list.
+CASES += [["-Sl", "--repo"], ["-Slq", "--repo"], ["-Sl", "--repo", "nosuchrepo"], ["-Sl", "--repo", "--color", "always", repos[0]]]
+CASES += [[f, r] for f in ("-Sl", "-Slq") for r in repos] + [["-Sl", repos[0], repos[-1], repos[0]]]
+for word, flags in {"list": "-Q", "files": "-Ql", "owner": "-Qo"}.items():
+    CASES += [[word, "bash"]]
+CASES += [["list", "--explicit"], ["list", "--foreign"], ["list", "--native", "--quiet"], ["list", "--unrequired", "--deps"]]
+known = subprocess.run([PACMAN, "-Slq"], capture_output=True, text=True).stdout.split()
+groups = set(subprocess.run([PACMAN, "-Sgq"], capture_output=True, text=True).stdout.split())
+info = [n for n in ["aspell-nb", "djvulibre", "git-delta", *known[::97]] if n in known and n not in groups]
+INFO = [({"LC_ALL": lang, "COLUMNS": columns}, ["-Si", "--repo", *info]) for lang in ("C", "POSIX", "C.UTF-8", "en_US.UTF-8", "de_DE.UTF-8") for columns in ("0", "60", "131")]
+INFO += [({"LC_ALL": "", "LC_TIME": a, "LC_MESSAGES": b, "COLUMNS": "80"}, ["-Si", "--repo", *info[:9]]) for a in ("C", "en_US.UTF-8", "de_DE.UTF-8") for b in ("C", "en_US.UTF-8", "de_DE.UTF-8")]
+FLAGS = {"list": ["-Q"], "files": ["-Ql"], "owner": ["-Qo"]}
+
+
+def compare(case, extra=(), env={}, number=itertools.count()):
+    mark = work / f"mark{next(number)}"
+    theirs = [w for w in case if w != "--repo"]
+    theirs = FLAGS.get(theirs[0], [theirs[0]]) + theirs[1:]
+    environment = {**BASE, **env}
+    ours = subprocess.run([BIN, *case, *extra], capture_output=True, env={**environment, "MARK": str(mark)}, stdin=subprocess.DEVNULL)
+    real = subprocess.run([PACMAN, *theirs, *extra], capture_output=True, env=environment, stdin=subprocess.DEVNULL)
+    ours.stderr = b"".join(l for l in ours.stderr.splitlines(True) if not l.startswith(NOISE))
+    same = (ours.returncode, ours.stdout, ours.stderr) == (real.returncode, real.stdout, real.stderr)
+    return same, mark.exists(), len(real.stdout), case, (ours.returncode, real.returncode, ours.stderr[-200:], real.stderr[-200:])
+
+
+def terminal(argv, env):
+    """What a command prints on a terminal, where pacman uses color. It also hides the cursor meanwhile, which argh doesn't."""
+    seen = []
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(str(argv[0]), [str(x) for x in argv], env)
+    while True:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        seen.append(data)
+    os.close(fd)
+    lines = b"".join(l for l in b"".join(seen).splitlines(True) if not l.startswith(NOISE))
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), lines.replace(b"\x1b[?25l", b"").replace(b"\x1b[?25h", b"")
+
+
+DESC = "%NAME%\n{n}\n\n%VERSION%\n{v}\n\n%BASE%\n{n}\n\n%DESC%\nAbout {n}\n\n%REASON%\n{r}\n\n%VALIDATION%\npgp\n\n{more}"
+FILES = "%FILES%\nusr/\nusr/bin/\nusr/bin/{n}\n\n%BACKUP%\netc/{n}.conf\t0123456789abcdef0123456789abcdef\n"
+HEALTHY = {"a": ("%DEPENDS%\nb>=2\nvirtual>=3\n\n%OPTDEPENDS%\nopt: for fun\nloose=9: not met\n\n", 0), "b": ("", 1), "c": ("%PROVIDES%\nvirtual=3\n\n", 1),
+           "d": ("%PROVIDES%\nvirtual\n\n", 1), "opt": ("", 1), "loose": ("%DEPENDS%\nloose\n\n", 1), "e+x": ("", 0), "e": ("%DEPENDS%\nb<1\n\n", 1)}
+
+
+def database(name, damage, repo=True):
+    root = work / name
+    local = root / "db/local"
+    local.mkdir(parents=True)
+    (local / "ALPM_DB_VERSION").write_text("9\n")
+    for n, (more, reason) in HEALTHY.items():
+        (local / f"{n}-2-1").mkdir()
+        (local / f"{n}-2-1/desc").write_text(DESC.format(n=n, v="2-1", r=reason, more=more))
+        (local / f"{n}-2-1/files").write_text(FILES.format(n=n))
+    (root / "db/sync").mkdir()
+    if repo:
+        entry = root / "entry/b-2-1"
+        entry.mkdir(parents=True)
+        (entry / "desc").write_text("%FILENAME%\nb-2-1-any.pkg.tar.zst\n\n%NAME%\nb\n\n%VERSION%\n2-1\n\n%ARCH%\nany\n\n")
+        subprocess.run(["bsdtar", "-czf", root / "db/sync/made.db", "-C", root / "entry", "b-2-1"], check=True)
+    (root / "pacman.conf").write_text(f"[options]\nDBPath = {root}/db\nArchitecture = auto\nSigLevel = Never\n[made]\nServer = file:///nowhere\n")
+    damage(root, local)
+    return root
+
+
+def text(path, change):
+    return lambda root, local: (local / path).write_text(change((local / path).read_text()))
+
+
+DAMAGE = {
+    "healthy": lambda root, local: None,
+    "no-desc": lambda root, local: (local / "b-2-1/desc").unlink(),
+    "empty-desc": text("b-2-1/desc", lambda t: ""),
+    "cut-desc": text("b-2-1/desc", lambda t: t[:30]),
+    "no-files": lambda root, local: (local / "b-2-1/files").unlink(),
+    "unsorted-files": text("b-2-1/files", lambda t: "%FILES%\nusr/bin/z\nusr/\nusr/bin/\nusr/bin/a\n"),
+    "bad-backup": text("b-2-1/files", lambda t: t.replace("\t", " ")),
+    "odd-section": text("b-2-1/files", lambda t: "%ODD%\nx\n\n" + t),
+    "unknown-key": text("b-2-1/desc", lambda t: t + "%NEWKEY%\nx\n\n"),
+    "two-line-text": text("b-2-1/desc", lambda t: t.replace("About b", "About b\nand more")),
+    "bad-reason": text("b-2-1/desc", lambda t: t.replace("%REASON%\n1", "%REASON%\n7")),
+    "bad-validation": text("b-2-1/desc", lambda t: t.replace("pgp", "magic")),
+    "bad-xdata": text("b-2-1/desc", lambda t: t + "%XDATA%\nnothing\n\n"),
+    "other-name": text("b-2-1/desc", lambda t: t.replace("%NAME%\nb", "%NAME%\nz")),
+    "other-version": text("b-2-1/desc", lambda t: t.replace("%VERSION%\n2-1", "%VERSION%\n3-1")),
+    "long-line": text("b-2-1/desc", lambda t: t.replace("About b", "x" * 1500)),
+    "long-file": text("b-2-1/files", lambda t: t.replace("usr/bin/b", "usr/bin/" + "b" * 1500)),
+    "two-versions": lambda root, local: shutil.copytree(local / "b-2-1", local / "b-3-1"),
+    "odd-folder": lambda root, local: (local / "nothing").mkdir(),
+    "odd-name": lambda root, local: shutil.copytree(local / "b-2-1", local / ".b-2-1"),
+    "stray-file": lambda root, local: (local / "f-1-1").write_text("x"),
+    "old-format": lambda root, local: (local / "ALPM_DB_VERSION").write_text("8\n"),
+    "no-version": lambda root, local: (local / "ALPM_DB_VERSION").unlink(),
+    "no-sync": lambda root, local: (root / "db/sync/made.db").unlink(),
+    "broken-sync": lambda root, local: (root / "db/sync/made.db").write_bytes(b"not a database"),
+    "signed-sync": lambda root, local: ((root / "db/sync/made.db.sig").write_bytes(b"x"), text2(root / "pacman.conf", "Never", "Optional")),
+    "unknown-setting": lambda root, local: text2(root / "pacman.conf", "SigLevel", "TotalDownload\nSigLevel"),
+    "unknown-repo-setting": lambda root, local: text2(root / "pacman.conf", "Server", "Color = 1\nServer"),
+    "no-repos": lambda root, local: text2(root / "pacman.conf", "[made]\nServer = file:///nowhere\n", ""),
+}
+
+
+def text2(path, old, new):
+    path.write_text(path.read_text().replace(old, new))
+
+
+SMALL = [["-Q"], ["-Qe"], ["-Qd"], ["-Qt"], ["-Qtt"], ["-Qdt"], ["-Qm"], ["-Qn"], ["-Ql"], ["-Ql", "b"], ["-Qe", "a"], ["-Qq", "e+x", "e"], ["-Sl", "--repo"], ["-Sl", "made"], ["-Qo", "/usr/bin/a"]]
+
+jobs, failed, own, passed_on = [], 0, 0, 0
+with concurrent.futures.ThreadPoolExecutor(6) as pool:
+    compare(["-Qm"])
+    jobs += [("this machine", pool.submit(compare, c)) for c in CASES]
+    jobs += [("LANG=" + lang, pool.submit(compare, c, (), {"LANG": lang})) for lang in ("C", "de_DE.UTF-8", "") for c in (["-Q"], ["-Qo", "bash"], ["-Sl", repos[0]])]
+    jobs += [(" ".join(f"{k}={v}" for k, v in env.items()), pool.submit(compare, c, (), env)) for env, c in INFO]
+    for name, damage in DAMAGE.items():
+        root = database(name, damage)
+        jobs += [(name, pool.submit(compare, c, ("--config", str(root / "pacman.conf")), {"XDG_CACHE_HOME": str(root / "cache")})) for c in SMALL]
+    for name, job in jobs:
+        same, handed, size, case, detail = job.result()
+        own, passed_on = own + (not handed), passed_on + handed
+        failed += not same
+        if not same or "-v" in sys.argv:
+            print("same     " if same else "DIFFERENT", "pacman" if handed else "own   ", name, " ".join(case)[:60], "" if same else detail)
+for case in (["-Q"], ["-Qe"], ["-Ql", "bash"], ["-Qo", "/usr/bin"], ["-Sl", repos[0]]):
+    env = {**BASE, "TERM": "xterm"}
+    if terminal([BIN, *case], env) != terminal([PACMAN, *case], env):
+        failed += 1
+        print("DIFFERENT on a terminal:", " ".join(case))
+print(f"{'FAIL' if failed else 'ok'}   {len(jobs) + 5} commands, {failed} different; argh answered {own} by itself and handed {passed_on} to pacman")
+
+# Searches find what pacman finds, whatever the pattern. argh prints them its own way, so only the names are compared.
+PIECES = ["git", "Web", "lib", "c++", "é", "É", ".", "*", "+", "?", "^", "$", "|", "(", ")", "[a-c]", "[^a-z]", "[[:upper:]]", "[[:digit:]]+", "\\w", "\\W", "\\s", "\\S", "\\b", "\\B", "\\<", "\\>", "\\.", "x{2}", "-"]
+
+
+def found(argv, env):
+    done = subprocess.run(argv, capture_output=True, env=env, stdin=subprocess.DEVNULL)
+    return sorted(set(done.stdout.split()))
+
+
+def search(seed):
+    draw = random.Random(seed)
+    pattern = "".join(draw.choice(PIECES) for _ in range(draw.randint(1, 4)))
+    if pattern == "-":  # pacman reads standard input for this one
+        return ""
+    ours, real = found([BIN, "search", "--repo", "--quiet", "--", pattern], BASE), found([PACMAN, "-Ssq", "--", pattern], BASE)
+    return "" if ours == real else f"search {pattern!r}: argh found {len(ours)}, pacman {len(real)}"
+
+
+start = int(os.environ.get("SEED", "0"))
+with concurrent.futures.ThreadPoolExecutor(6) as pool:
+    wrong = [w for w in pool.map(search, range(start, start + 200)) if w]
+for line in wrong:
+    print("FAIL", line)
+print(f"{'FAIL' if wrong else 'ok  '} 200 random searches, {len(wrong)} different")
+shutil.rmtree(work)
+sys.exit(bool(failed or wrong))

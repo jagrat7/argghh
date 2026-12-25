@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Checks how argh gets build files, against an AUR that runs on this machine: updates, bad answers and interrupted runs.
+
+usage: build-files [CASE..]    Needs git and build/argh. Installs nothing: sudo, pacman and makepkg are the shims.
+"""
+import concurrent.futures, http.server, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.parse
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = os.environ.get("ARGH", str(ROOT / "build/argh"))
+SHIMS = ROOT / "scripts/verify/shims"
+CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "XDG_")) and k not in ("AURDEST", "PACMAN_AUTH", "SOCKS5_PROXY")}
+
+
+class Aur:
+    """Serves the RPC and the Git repositories in a folder. `trouble` says what to do with Git's requests."""
+
+    def __init__(self, dir):
+        self.dir, self.packages, self.asked, self.trouble = dir, {}, [], ""
+        aur = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def answer(self, code, kind, body, cut=False):
+                self.send_response(code)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[: len(body) // 2] if cut else body)
+                self.close_connection = self.close_connection or cut
+
+            def do_GET(self):
+                url = urllib.parse.urlparse(self.path)
+                aur.asked.append(self.path)
+                if url.path != "/rpc":
+                    return self.git(b"")
+                query = urllib.parse.parse_qs(url.query)
+                if query["type"] == ["info"]:
+                    found = [aur.packages[n] for n in query["arg[]"] if n in aur.packages]
+                else:
+                    found = [p for p in aur.packages.values() if query["arg"][0] in p["Provides"]]
+                self.answer(200, "application/json", json.dumps({"version": 5, "results": found}).encode())
+
+            def do_POST(self):
+                aur.asked.append(self.path)
+                self.git(self.rfile.read(int(self.headers["Content-Length"])) if "Content-Length" in self.headers else self.chunks())
+
+            def chunks(self):
+                out = b""
+                while size := int(self.rfile.readline(), 16):
+                    out += self.rfile.read(size)
+                    self.rfile.readline()
+                self.rfile.readline()
+                return out
+
+            def git(self, body):
+                url = urllib.parse.urlparse(self.path)
+                ours = "argghh" in self.headers["User-Agent"]
+                if ours and aur.trouble == "refused":
+                    return self.answer(429, "text/plain", b"too many")
+                if aur.trouble == "slow" and b"command=fetch" in body:
+                    time.sleep(3)
+                env = {**CLEAN, "GIT_PROJECT_ROOT": str(aur.dir), "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": urllib.parse.unquote(url.path), "QUERY_STRING": url.query,
+                       "REQUEST_METHOD": self.command, "CONTENT_TYPE": self.headers["Content-Type"] or "", "GIT_PROTOCOL": self.headers["Git-Protocol"] or "",
+                       "CONTENT_LENGTH": str(len(body)), "HTTP_CONTENT_ENCODING": self.headers["Content-Encoding"] or ""}
+                head, _, reply = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout.partition(b"\r\n\r\n")
+                fields = dict(l.split(": ", 1) for l in head.decode().split("\r\n"))
+                pack = ours and b"PACK" in reply
+                if pack and aur.trouble == "garbled":
+                    reply = reply[:-60] + b"x" * 56 + reply[-4:]
+                if pack and aur.trouble == "short packets":
+                    reply = reply[:-30]
+                self.answer(int(fields.get("Status", "200 OK").split()[0]), fields.get("Content-Type", "text/plain"), reply, cut=pack and aur.trouble == "cut off")
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.handle_error = lambda *_: None  # argh hanging up is part of some cases
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def publish(self, base, version, names=None, depends=(), provides=()):
+        """Commits a new version of a package base, the way its maintainer would."""
+        work = self.dir / f"work-{base}"
+        names = names or [base]
+        if not work.exists():
+            git(self.dir, "init", "-q", "-b", "master", work.name)
+        (work / "PKGBUILD").write_text(f"pkgbase={base}\npkgver={version}\n")
+        (work / ".SRCINFO").write_text(f"pkgbase = {base}\n\tpkgver = {version}\n\tpkgrel = 1\n\tarch = any\n" + "".join(f"\tdepends = {d}\n" for d in depends) + "".join(f"\npkgname = {n}\n" for n in names))
+        git(work, "add", "-A")
+        git(work, "commit", "-qm", str(version))
+        shutil.rmtree(self.dir / f"{base}.git", ignore_errors=True)
+        git(self.dir, "clone", "-q", "--bare", work.name, f"{base}.git")
+        for n in names:
+            self.packages[n] = {"Name": n, "PackageBase": base, "Version": f"{version}-1", "Depends": list(depends), "Provides": list(provides), "LastModified": 1}
+
+
+def git(dir, *words):
+    done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(dir), *words], env={**CLEAN, "GIT_CONFIG_GLOBAL": "/dev/null"}, capture_output=True, text=True)
+    assert done.returncode == 0, f"git {words}: {done.stderr}"
+    return done.stdout.strip()
+
+
+class Lab:
+    def __init__(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix="argghh-verify-"))
+        (self.dir / "aur").mkdir()
+        (self.dir / "home").mkdir()
+        self.aur = Aur(self.dir / "aur")
+        self.cache = self.dir / "home/.cache/argh"
+        self.env = {**CLEAN, "HOME": str(self.dir / "home"), "VERIFY_LOG": str(self.dir / "log"), "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+    def start(self, *words):
+        argv = [BIN, *words, "--noconfirm", "--aururl", self.aur.url, "--aurrpcurl", f"{self.aur.url}/rpc?"]
+        argv += [w for n in ("sudo", "pacman", "makepkg", "gpg") for w in (f"--{n}", str(SHIMS / n))]
+        self.aur.asked.clear()
+        return subprocess.Popen(argv, env=self.env, cwd=self.dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    def install(self, *names, code=0):
+        run = self.start("-S", *names)
+        out = run.communicate(timeout=60)[0]
+        assert run.returncode == code, f"exit {run.returncode}: {out}"
+        return out
+
+    def by_git(self):
+        """Whether Git had to download something itself."""
+        return any("info/refs" in p for p in self.aur.asked)
+
+    def holds(self, base, version, commits):
+        """The folder is what `git clone` would have made, with nothing else next to it."""
+        dir = self.cache / base
+        assert f"pkgver={version}" in (dir / "PKGBUILD").read_text(), "old build files"
+        assert git(dir, "remote", "get-url", "origin") == f"{self.aur.url}/{base}.git"
+        assert git(dir, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/master"
+        assert git(dir, "rev-parse", "HEAD") == git(dir, "rev-parse", "origin/master") == git(self.aur.dir / f"{base}.git", "rev-parse", "master")
+        assert git(dir, "rev-list", "--count", "HEAD") == str(commits), "history is incomplete"
+        assert [l for l in git(dir, "status", "--porcelain").splitlines() if ".pkg.tar" not in l] == [], "changed files"
+        git(dir, "fsck", "--strict")
+
+    def folders(self):
+        return sorted(p.name for p in self.cache.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def fresh(lab):
+    lab.aur.publish("one", 1)
+    lab.aur.publish("one", 2, depends=["two"])
+    lab.aur.publish("two", 5)
+    lab.install("one")
+    lab.holds("one", 2, 2)
+    lab.holds("two", 5, 1)
+    assert not lab.by_git() and lab.folders() == ["one", "two"]
+
+
+def split_package(lab):
+    lab.aur.publish("tools", 1, names=["tool-a", "tool-b"])
+    lab.install("tool-b")
+    lab.holds("tools", 1, 1)
+    assert not lab.by_git() and lab.folders() == ["tools"]
+
+
+def one_of_several_providers(lab):
+    for name in ("left", "right"):
+        lab.aur.publish(name, 1, provides=["thing"])
+    lab.aur.publish("app", 1, depends=["thing"])
+    lab.install("app")
+    assert lab.folders() == ["app", "left"], lab.folders()
+
+
+def update(lab):
+    lab.aur.publish("one", 1)
+    lab.install("one")
+    git(lab.cache / "one", "update-ref", "AUR_SEEN", "HEAD")
+    (lab.cache / "one/PKGBUILD").write_text("changed by a build")
+    lab.aur.publish("one", 2)
+    lab.aur.publish("one", 3)
+    out = lab.install("one")
+    assert "-pkgver=1" in out and "+pkgver=3" in out, "the change since the last approval was not shown"
+    lab.holds("one", 3, 3)
+    assert not lab.by_git()
+    lab.install("one")
+    assert not any(".git" in p and "fetch" in p for p in lab.aur.asked)
+    lab.holds("one", 3, 3)
+
+
+def trouble(kind):
+    def case(lab):
+        lab.aur.publish("one", 1)
+        lab.aur.trouble = kind
+        lab.install("one")
+        assert lab.by_git(), "nothing went wrong, so this proves nothing"
+        lab.holds("one", 1, 1)
+        lab.aur.publish("one", 2)
+        lab.install("one")
+        lab.holds("one", 2, 2)
+    return case
+
+
+def interrupted(lab):
+    lab.aur.publish("one", 1)
+    for how in (signal.SIGINT, signal.SIGKILL):
+        lab.aur.trouble = "slow"
+        run = lab.start("-S", "one")
+        time.sleep(1)
+        os.killpg(run.pid, how)
+        run.communicate()
+        assert run.returncode != 0 and lab.folders() == [], lab.folders()
+    lab.aur.trouble = ""
+    lab.install("one")
+    lab.holds("one", 1, 1)
+
+
+def broken_folder(lab):
+    """What Git can leave behind when it is killed at a bad moment."""
+    lab.aur.publish("one", 1)
+    dir = lab.cache / "one"
+    def no_commit():
+        shutil.rmtree(dir, ignore_errors=True)
+        dir.mkdir(parents=True)
+        git(dir, "init", "-q", "-b", "master")
+        git(dir, "remote", "add", "origin", f"{lab.aur.url}/one.git")
+    def no_files():
+        shutil.rmtree(dir)
+        git(lab.cache, "clone", "-q", "-n", f"{lab.aur.url}/one.git")
+    for state in (no_commit, no_files):
+        state()
+        lab.install("one")
+        lab.holds("one", 1, 1)
+
+
+def unreachable(lab):
+    lab.aur.publish("one", 1)
+    lab.aur.server.shutdown()
+    lab.aur.server.server_close()
+    assert "nothing was installed" in lab.install("one", code=1) and lab.folders() == []
+
+
+CASES = {"fresh": fresh, "split-package": split_package, "providers": one_of_several_providers, "update": update, "interrupted": interrupted,
+         "broken-folder": broken_folder, "unreachable": unreachable,
+         **{kind.replace(" ", "-"): trouble(kind) for kind in ("refused", "garbled", "short packets", "cut off")}}
+
+
+def check(name):
+    lab = Lab()
+    try:
+        CASES[name](lab)
+        return f"ok   {name}"
+    except Exception as e:
+        return f"FAIL {name}: {type(e).__name__} {e}"
+    finally:
+        shutil.rmtree(lab.dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(check, sys.argv[1:] or CASES))
+    print("\n".join(results))
+    sys.exit(any(r.startswith("FAIL") for r in results))

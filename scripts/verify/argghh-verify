@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Drives argghh the way a user does and checks it against yay and pacman.
+
+  argghh-verify build               build build/argh
+  argghh-verify doctor              is this build worth testing? (read-only)
+  argghh-verify read [FEATURE..]    compare read-only commands with yay
+  argghh-verify install [CASE..]    compare the commands an install would run, with nothing installed
+  argghh-verify menus [CASE..]      answer the interactive menus on a terminal, and compare with yay
+  argghh-verify repos               compare -Si with pacman for every repository package
+  argghh-verify bench [--runs N]    time argghh, yay and paru
+  argghh-verify clean               remove scratch folders, keep evidence
+
+Evidence is written to build/verify/. Set YAY and PARU to choose the binaries to compare with.
+"""
+import concurrent.futures, difflib, json, os, pathlib, pty, re, select, shutil, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BIN = ROOT / "build/argh"
+OUT = ROOT / "build/verify"
+SHIMS = ROOT / "scripts/verify/shims"
+YAY = os.environ.get("YAY") or shutil.which("yay")
+PARU = os.environ.get("PARU") or shutil.which("paru")
+
+READ = {
+    "search": ["-Ss --repo linux", "-Ss --repo python numpy", "-Ss --repo ^gtk[34]$", "-Ss --repo --sortby name vim",
+               "-Ss --aur --sortby votes browser", "-Ss --topdown --repo editor", "-Ss wallpaperengine --color always",
+               "-Ssq linux zen", "-Ss --aur --searchby maintainer jguer", "-Ss --repo --singlelineresults zlib"],
+    "info": ["-Si linux pacman", "-Si aur/yay", "-Sii paru", "-Si base-devel", "-Si --aur", "-Si nosuchpackage"],
+    "upgrades": ["-Qu", "-Quq", "-Qua", "-Qu --repo", "-Que", "-Qud", "-Quu", "-Qum"],
+    "news": ["-Pw", "-Pww"],
+    "passthrough": ["-Q", "-Qi bash", "-Qdt", "-Sl core", "-T glibc>=99", "-Sg", "-Sp bash"],
+    "getpkgbuild": ["-Gp linux vim", "-Gp aur/paru", "-Gp nosuchpackage"],
+}
+
+INSTALL = {
+    "repo": "-S --noconfirm htop",
+    "repo-asdeps": "-S --noconfirm --asdeps extra/htop",
+    "group": "-S --noconfirm xorg-apps",
+    "aur": "-S --noconfirm yay-bin",
+    "aur-needs-aur": "-S --noconfirm pamac-aur",
+    "aur-needs-make": "-S --noconfirm --removemake paru",
+    "needed": "-S --noconfirm --needed google-chrome",
+    "download-only": "-Sw --noconfirm yay-bin",
+    "mixed": "-S --noconfirm htop yay-bin",
+    "upgrade": "-Su --noconfirm",
+    "orphans": "-Yc --noconfirm",
+    "remove": "-R --noconfirm htop",
+}
+
+
+def run(argv, env=None, cwd=None):
+    started = time.monotonic()
+    done = subprocess.run([str(a) for a in argv], capture_output=True, text=True, errors="replace", env=env, cwd=cwd,
+                          stdin=subprocess.DEVNULL, timeout=300)
+    return {"argv": [str(a) for a in argv], "code": done.returncode, "out": done.stdout, "err": done.stderr,
+            "seconds": round(time.monotonic() - started, 3)}
+
+
+def save(name, data):
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / name).write_text(json.dumps(data, indent=1))
+
+
+def need(path, what):
+    if not path or not pathlib.Path(path).exists():
+        sys.exit(f"{what} was not found; this check needs it")
+
+
+def without_noise(text):
+    lines = [l for l in text.splitlines() if not re.search(r"exit status \d+$", l)]
+    return [re.sub(r"\[\d[\dhdm]*\]", "[age]", l) for l in lines]
+
+
+def compare_read(item):
+    feature, case = item
+    ours, theirs = run([BIN, *case.split()]), run([YAY, *case.split()])
+    a, b = without_noise(ours["out"] + ours["err"]), without_noise(theirs["out"] + theirs["err"])
+    if case.startswith("-Pw"):  # yay colors the news in a file too, with an extra line for the last code
+        a, b = ([l for l in (re.sub(r"\x1b\[\d*m", "", l) for l in lines) if l.strip()] for lines in (a, b))
+    verdict = "same" if a == b else "same, ties in another order" if feature == "search" and sorted(a) == sorted(b) else "DIFFERENT"
+    if ours["code"] != theirs["code"]:
+        verdict = f"DIFFERENT exit status {ours['code']} and {theirs['code']}"
+    if verdict.startswith("DIFFERENT") and re.search(r"connection reset|timeout|no such host|EOF", theirs["err"]):
+        verdict = "NOT CHECKED, the server refused yay"
+    diff = list(difflib.unified_diff(b, a, "yay", "argghh", lineterm="", n=0))[:20] if verdict != "same" else []
+    return {"feature": feature, "case": case, "verdict": verdict, "diff": diff, "argghh": ours, "yay": theirs}
+
+
+MENUS = {
+    "pick-one": ("paru-bin", [("to install", "1"), ("[N]one", "n"), ("[N]one", "n")]),
+    "pick-none": ("paru-bin", [("to install", "")]),
+    "pick-range": ("--repo htop", [("to install", "1-2")]),
+    "clean-diff": ("-S yay-bin", [("[N]one", "n"), ("[N]one", "a"), ("Proceed", "y")]),
+    "diff-refuse": ("-S yay-bin", [("[N]one", "n"), ("[N]one", "all"), ("Proceed", "n")]),
+    "abort": ("-S yay-bin", [("[N]one", "ab")]),
+    "make-deps": ("-S paru", [("Enter a number", ""), ("[N]one", "n"), ("[N]one", "n"), ("Remove make", "y")]),
+    "provider": ("-S java-runtime", [("Enter a number", "2")]),
+}
+
+
+MENU_STYLE = ["--review", "menus"]
+
+
+def interact(argv, env, cwd, answers):
+    """Runs a command on a terminal and types each answer when its prompt shows up."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execve(str(argv[0]), [str(a) for a in argv], {**env, "PAGER": "cat", "TERM": "xterm", "COLUMNS": "120"})
+    seen, at, answers = "", 0, list(answers)
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                seen += os.read(fd, 65536).decode(errors="replace")
+            except OSError:
+                break
+        elif answers:
+            found = seen.find(answers[0][0], at)
+            if found >= 0:
+                at = len(seen)
+                os.write(fd, (answers.pop(0)[1] + "\n").encode())
+    else:
+        os.kill(pid, 9)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    os.close(fd)
+    return {"argv": [str(a) for a in argv], "code": code, "out": seen, "err": "", "unanswered": [a[0] for a in answers], "stalled": code == -9}
+
+
+def compare_menu(name):
+    case, answers = MENUS[name]
+    ours, a = simulate(BIN, case, MENU_STYLE, answers=answers)
+    theirs, b = simulate(YAY, case, answers=answers)
+    a, b = ([c for c in x if not c.startswith("gpg")] for x in (a, b))
+    asked = not any(r["unanswered"] or r["stalled"] for r in (ours, theirs))
+    same = a == b and asked and (ours["code"] == 0) == (theirs["code"] == 0)
+    diff = list(difflib.unified_diff(b, a, "yay", "argghh", lineterm="", n=0)) + ([] if asked else [f"{n}: never asked {r['unanswered']}, stalled {r['stalled']}" for n, r in (("argghh", ours), ("yay", theirs))])
+    refused = re.search(r"Connection reset|connection reset|Could not resolve", theirs["out"])
+    return {"case": f"{name}: {case} {[x[1] for x in answers]}", "verdict": "same" if same else "NOT CHECKED, the server refused yay" if refused else f"DIFFERENT exit {ours['code']}/{theirs['code']}",
+            "diff": diff, "commands": a, "argghh": ours, "yay": theirs}
+
+
+def simulate(binary, case, extra=(), answers=None):
+    home = pathlib.Path(tempfile.mkdtemp(prefix="argghh-verify-"))
+    log = home / "log"
+    log.touch()
+    env = {**os.environ, "HOME": str(home), "VERIFY_LOG": str(log)}
+    for name in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "AURDEST", "PACMAN_AUTH"):
+        env.pop(name, None)
+    options = [w for n in ("sudo", "pacman", "makepkg", "gpg") for w in (f"--{n}", str(SHIMS / n))]
+    argv = [binary, *case.split(), *options, *extra]
+    result = run(argv, env=env, cwd=home) if answers is None else interact(argv, env, home, answers)
+    commands = []
+    for line in log.read_text().splitlines():
+        words = [w.replace(str(home / ".cache/argh"), "CACHE").replace(str(home / ".cache/yay"), "CACHE") for w in line.split(" ")]
+        if words[0] in ("sudo", "pacman") and "-R" in words and "-u" in words:
+            words = [w for w in words if w != "-s"]  # on purpose: argh names every package it removes itself, yay lets pacman pick more
+        cut = words.index("--") if "--" in words else len(words)
+        commands.append(" ".join([words[0], *sorted(words[1:cut]), *(["--", *sorted(words[cut + 1:])] if cut < len(words) else [])]))
+    shutil.rmtree(home, ignore_errors=True)
+    return result, commands
+
+
+def compare_install(name):
+    ours, a = simulate(BIN, INSTALL[name], MENU_STYLE)
+    theirs, b = simulate(YAY, INSTALL[name])
+    keep = lambda list_: [c for c in list_ if not c.startswith("gpg")]
+    a, b = keep(a), keep(b)
+    verdict = "same" if a == b else "DIFFERENT"
+    if (ours["code"] == 0) != (theirs["code"] == 0):
+        verdict = f"DIFFERENT exit status {ours['code']} and {theirs['code']}"
+    diff = list(difflib.unified_diff(b, a, "yay", "argghh", lineterm="", n=0)) if verdict != "same" else []
+    return {"case": f"{name}: {INSTALL[name]}", "verdict": verdict if a or b else f"{verdict}, but nothing was run", "diff": diff, "commands": a, "argghh": ours, "yay": theirs}
+
+
+def report(name, results):
+    save(f"{name}.json", results)
+    for r in results:
+        mark = "ok  " if r["verdict"].startswith("same") else "??? " if r["verdict"].startswith("NOT") else "FAIL"
+        print(f"{mark} {r['case']}  ({r['verdict']})")
+        if r["verdict"].startswith("DIFFERENT"):
+            print("\n".join("       " + line[:200] for line in r["diff"][:20]))
+    bad = sum(not r["verdict"].startswith("same") for r in results)
+    print(f"{len(results) - bad} of {len(results)} match. Evidence: {OUT / name}.json")
+    return 1 if bad else 0
+
+
+def main():
+    command, rest = (sys.argv[1] if len(sys.argv) > 1 else "help"), sys.argv[2:]
+    if command == "build":
+        BIN.parent.mkdir(exist_ok=True)
+        return subprocess.call(["make", "build"], cwd=ROOT)
+    if command == "doctor":
+        need(BIN, "build/argh")
+        newest = max(p.stat().st_mtime for p in (ROOT / "src").rglob("*.blood"))
+        checks = {"argghh": run([BIN, "-V"])["out"].strip(), "build is newer than the sources": BIN.stat().st_mtime >= newest,
+                  "yay": run([YAY, "-V"])["out"].strip() if YAY else "missing",
+                  "paru": run([PARU, "-V"])["out"].strip() if PARU else "missing",
+                  "AUR reachable": run([BIN, "-Si", "aur/yay"])["code"] == 0}
+        print("\n".join(f"{k}: {v}" for k, v in checks.items()))
+        return 0 if all(checks.values()) else 1
+    if command == "read":
+        need(YAY, "yay")
+        cases = [(f, c) for f in (rest or READ) for c in READ[f]]
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            return report("read", list(pool.map(compare_read, cases)))
+    if command == "install":
+        need(YAY, "yay")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            return report("install", list(pool.map(compare_install, rest or INSTALL)))
+    if command == "menus":
+        need(YAY, "yay")
+        with concurrent.futures.ProcessPoolExecutor(2) as pool:
+            return report("menus", list(pool.map(compare_menu, rest or MENUS)))
+    if command == "repos":
+        names = sorted(set(run(["pacman", "-Slq"])["out"].split()) - set(run(["pacman", "-Sg"])["out"].split()))
+        env = {**os.environ, "LC_ALL": "en_US.UTF-8", "LANGUAGE": ""}
+        chunks = [names[i::4] for i in range(4)]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            same = list(pool.map(lambda c: run([BIN, "-Si", "--repo", *c], env)["out"] == run(["pacman", "-Si", *c], env)["out"], chunks))
+        save("repos.json", {"packages": len(names), "same": same})
+        print(f"{'ok  ' if all(same) else 'FAIL'} -Si for {len(names)} packages against pacman")
+        return 0 if all(same) else 1
+    if command == "bench":
+        return subprocess.call([sys.executable, str(ROOT / "scripts/verify/bench.py"), *rest])
+    if command == "clean":
+        for path in pathlib.Path(tempfile.gettempdir()).glob("argghh-verify-*"):
+            shutil.rmtree(path, ignore_errors=True)
+        print(f"scratch removed, evidence kept in {OUT}")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

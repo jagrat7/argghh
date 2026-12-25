@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stands in for sudo, pacman, makepkg and gpg. Records its arguments and changes nothing.
+name=$(basename "$0")
+{
+  printf '%s' "$name"
+  [ "$name" = makepkg ] && printf ' @%s' "$(basename "$PWD")"
+  for word in "$@"; do printf ' %s' "$word"; done
+  echo
+} >>"$VERIFY_LOG"
+[ "$name" = makepkg ] || exit 0
+field() { sed -n "s/^[[:space:]]*$1 = //p" .SRCINFO; }
+epoch=$(field epoch | head -1)
+version="${epoch:+$epoch:}$(field pkgver | head -1)-$(field pkgrel | head -1)"
+files=$(field pkgname | while read -r pkg; do echo "$PWD/$pkg-$version-x86_64.pkg.tar.zst"; done)
+case " $* " in
+  *" --packagelist "*) echo "$files" ;;
+  *" --noprepare "*) echo "$files" | while read -r file; do : >"$file"; done ;;
+esac
