@@ -1,6 +1,0 @@
-{
-    "go.lintTool": "golangci-lint",
-    "gopls": {
-        "formatting.local": "github.com/Jguer/yay/v13"
-    }
-}
