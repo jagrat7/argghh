@@ -1,0 +1,191 @@
+namespace argghh.pacconf
+
+pub struct Repo {
+    name: str
+    usage: Vec<str> = []
+}
+
+/// The settings from `pacman.conf` that argh acts on. Everything else stays with pacman.
+pub struct Conf {
+    root: str = "/"
+    db_path: str = ""
+    cache_dirs: Vec<str> = []
+    ignore_pkgs: Vec<str> = []
+    ignore_groups: Vec<str> = []
+    architectures: Vec<str> = []
+    clean_method: Vec<str> = []
+    color: bool = false
+    repos: Vec<Repo> = []
+    /// Whether there is a setting pacman doesn't know. It prints a warning for each.
+    has_unknown: bool = false
+}
+
+pub struct Unreadable { path: str }
+
+const MAX_DEPTH: u64 = 10
+/// More files than any real setup includes. Files that include each other many times would take hours.
+const MAX_FILES: u64 = 1000
+
+/// Settings that argh leaves to pacman.
+const OTHERS: str = " Server CacheServer SigLevel Usage UseSyslog ILoveCandy VerbosePkgLists CheckSpace NoProgressBar DisableDownloadTimeout DisableSandbox DisableSandboxFilesystem DisableSandboxSyscalls NoUpgrade NoExtract HoldPkg HookDir GPGDir LogFile DownloadUser XferCommand LocalFileSigLevel RemoteFileSigLevel ParallelDownloads "
+
+priv fn machine() -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/proc/sys/kernel/arch") catch { _ => "x86_64" }).trim()
+}
+
+priv fn with_slash(path: str) -> str { if path.ends_with("/") { path.clone() } else { "$path/" } }
+
+priv fn push_words(mut out: Vec<str>, value: str) {
+    for word in value.split(" ") { if word != "" { out.push(word.clone()) } }
+}
+
+/// Whether the `[...]` that starts at `at` has `b` in it, and where it ends. `.None` when it is never closed.
+priv fn in_brackets(pattern: [std.text.Char], at: u64, b: std.text.Char) -> Option<(bool, u64)> {
+    let i = at + 1
+    let not = i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^')
+    if not { i += 1 }
+    let first = i
+    let hit = false
+    while i < pattern.len() && (pattern[i] != ']' || i == first) {
+        let is_range = i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']'
+        let high = if is_range { pattern[i + 2] } else { pattern[i] }
+        if b >= pattern[i] && b <= high { hit = true }
+        i += if is_range { 3 } else { 1 }
+    }
+    if i >= pattern.len() { return .None }
+    .Some((hit != not, i + 1))
+}
+
+/// Where the pattern goes on after matching one character at `p`, if it matches.
+priv fn step(pattern: [std.text.Char], p: u64, b: std.text.Char) -> Option<u64> {
+    if p >= pattern.len() { return .None }
+    if pattern[p] == '[' { if in_brackets(pattern, p, b) is .Some(found) { return if found.0 { .Some(found.1) } else { .None } } }
+    if pattern[p] == '?' || pattern[p] == b { .Some(p + 1) } else { .None }
+}
+
+/// Whether a name fits a pattern with `*`, `?` and `[...]`, character by character.
+pub fn glob_matches(pattern_text: str, name_text: str) -> bool {
+    let pattern: Vec<std.text.Char> = []
+    let name: Vec<std.text.Char> = []
+    for c in pattern_text.chars() { pattern.push(c) }
+    for c in name_text.chars() { name.push(c) }
+    let p: u64 = 0
+    let n: u64 = 0
+    let star = pattern.len()
+    let mark: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p
+            mark = n
+            p += 1
+        } else if step(pattern, p, name[n]) is .Some(next) {
+            p = next
+            n += 1
+        } else if star < pattern.len() {
+            p = star + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn is_pattern(text: str) -> bool { text.contains("*") || text.contains("?") || text.contains("[") }
+
+/// The files an `Include` names, in the order pacman reads them. A relative pattern starts in the current folder.
+priv fn expand(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if !is_pattern(pattern) { return [pattern.clone()] }
+    let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { "" }]
+    for part in pattern.split("/") {
+        if part == "" { continue }
+        let next: Vec<str> = []
+        for dir in found {
+            if !is_pattern(part) {
+                next.push(std.path.join(dir, part))
+                continue
+            }
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(if dir == "" { "." } else { dir.clone() }) catch { std.sys.IoError { .. } => [] } {
+                if glob_matches(part, e.name) && (part.starts_with(".") || !e.name.starts_with(".")) { names.push(e.name.clone()) }
+            }
+            names.sort()
+            for name in names { next.push(std.path.join(dir, name)) }
+        }
+        found = move next
+    }
+    let out: Vec<str> = []
+    for path in found { if std.sys.Fs.exists(path) ?? false { out.push(path.clone()) } }
+    out
+}
+
+/// Whether pacman refuses databases without a signature. The last word about it counts.
+priv fn wants_signed_databases(level: str) -> bool {
+    let wants = false
+    for word in level.split(" ") {
+        match word {
+            "Required" | "DatabaseRequired" => wants = true,
+            "Optional" | "Never" | "DatabaseOptional" | "DatabaseNever" => wants = false,
+            _ => {},
+        }
+    }
+    wants
+}
+
+priv fn read_into(path: str, depth: u64, mut files: u64, mut section: str, mut conf: Conf) needs { std.sys.Fs } fails { Unreadable } {
+    files += 1
+    if depth > MAX_DEPTH || files > MAX_FILES { fail Unreadable { path: path.clone() } }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unreadable { path: path.clone() } }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..line.len() - 1].clone()
+            if section != "options" && !conf.repos.any({ r => r.name == section }) {
+                conf.repos.push(Repo { name: section.clone() })
+            }
+            continue
+        }
+        let eq = line.find("=") catch { NotFound { .. } => line.len() }
+        let key = line[..eq].trim()
+        let value = if eq < line.len() { line[eq + 1..].trim() } else { "" }
+        if key == "Include" {
+            for file in expand(value) { read_into(file, depth + 1, mut files, mut section, mut conf)? }
+            continue
+        }
+        if section != "options" {
+            if !" Server CacheServer SigLevel Usage ".contains(" $key ") || (key == "SigLevel" && wants_signed_databases(value)) { conf.has_unknown = true }
+            if key == "Usage" { for r in mut conf.repos { if r.name == section { push_words(mut r.usage, value) } } }
+            continue
+        }
+        match key {
+            "RootDir" => conf.root = value.clone(),
+            "DBPath" => conf.db_path = value.clone(),
+            "CacheDir" => push_words(mut conf.cache_dirs, value),
+            "IgnorePkg" => push_words(mut conf.ignore_pkgs, value),
+            "IgnoreGroup" => push_words(mut conf.ignore_groups, value),
+            "Architecture" => push_words(mut conf.architectures, value),
+            "CleanMethod" => push_words(mut conf.clean_method, value),
+            "Color" => conf.color = true,
+            _ => if !OTHERS.contains(" $key ") || (key == "SigLevel" && wants_signed_databases(value)) { conf.has_unknown = true },
+        }
+    }
+}
+
+/// Reads `path` and its includes, with pacman's own defaults for what it leaves out.
+pub fn load(path: str) -> Conf needs { std.sys.Fs } fails { Unreadable } {
+    let conf = Conf {}
+    let section = ""
+    let files: u64 = 0
+    read_into(path, 0, mut files, mut section, mut conf)?
+    if conf.db_path == "" { conf.db_path = std.path.join(conf.root, "var/lib/pacman/") }
+    conf.db_path = with_slash(conf.db_path)
+    if conf.cache_dirs.len() == 0 { conf.cache_dirs.push("/var/cache/pacman/pkg/") }
+    if conf.clean_method.len() == 0 { conf.clean_method.push("KeepInstalled") }
+    let arches: Vec<str> = []
+    for a in conf.architectures { arches.push(if a == "auto" { machine() } else { a.clone() }) }
+    conf.architectures = move arches
+    conf
+}

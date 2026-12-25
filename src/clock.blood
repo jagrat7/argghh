@@ -1,0 +1,108 @@
+namespace argghh.clock
+
+pub fn zone() -> time.TimeZone needs { std.sys.Fs, std.sys.Env } {
+    let name = std.sys.Env.var("TZ") ?? ""
+    if name.starts_with(":") { name = name[1..].clone() }
+    if name != "" { return time.load_system(name) catch { _ => time.TimeZone.utc() } }
+    let raw = std.sys.Fs.read("/etc/localtime") catch { std.sys.IoError { .. } => return time.TimeZone.utc() }
+    time.TimeZone.parse(raw) catch { _ => time.TimeZone.utc() }
+}
+
+/// 1 January 1970 was a Thursday.
+const WEEKDAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn civil(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe.to_i64() + era * 400 + if month <= 2 { 1 } else { 0 }
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// A time the calendar can show, from year 1 to 9999. Times come from servers and databases, which may say anything.
+priv fn sane(unix: i64) -> i64 { std.num.clamp(unix, -62_135_596_800, 253_402_214_400) }
+
+priv fn split(unix: i64) -> (i64, i64) {
+    let day = if unix >= 0 { unix / 86_400 } else { (unix - 86_399) / 86_400 }
+    (day, unix - day * 86_400)
+}
+
+/// The local date, as `2026-12-24`.
+pub fn day(unix: i64, tz: time.TimeZone) -> str {
+    let at = sane(unix)
+    let d = civil(split(at + tz.offset_at(at).offset_secs.to_i64()).0)
+    "${d.0}-${two(d.1)}-${two(d.2)}"
+}
+
+/// The local date and time as pacman prints it: `Sat 24 Oct 2026 09:09:41 AM EDT`.
+pub fn full(when: i64, tz: time.TimeZone) -> str {
+    let unix = sane(when)
+    let info = tz.offset_at(unix)
+    let at = split(unix + info.offset_secs.to_i64())
+    let d = civil(at.0)
+    let hour = at.1.to_u64() / 3600
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let weekday = WEEKDAYS[((at.0 % 7 + 7) % 7).to_u64()].clone()
+    "$weekday ${two(d.2)} ${MONTHS[d.1 - 1]} ${d.0} ${two(twelve)}:${two(at.1.to_u64() / 60 % 60)}:${two(at.1.to_u64() % 60)} ${if hour < 12 { "AM" } else { "PM" }} ${info.abbrev}"
+}
+
+/// Days since 1970 for a date in the Gregorian calendar.
+pub fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Formats a local time with the common `strftime` directives. Others stay as they are.
+pub fn format(pattern: str, when: i64, tz: time.TimeZone) -> str {
+    let unix = sane(when)
+    let info = tz.offset_at(unix)
+    let at = split(unix + info.offset_secs.to_i64())
+    let d = civil(at.0)
+    let seconds = at.1.to_u64()
+    let hour = two(seconds / 3600)
+    let minute = two(seconds / 60 % 60)
+    let second = two(seconds % 60)
+    let out = ""
+    let from: u64 = 0
+    while from < pattern.len() {
+        let next = pattern.find_from("%", from) catch { NotFound { .. } => pattern.len() }
+        out.push(pattern[from..next])
+        if next + 1 >= pattern.len() {
+            out.push(pattern[next..])
+            break
+        }
+        from = next + 2
+        match pattern.byte(next + 1) {
+            'Y' => out.push("${d.0}"),
+            'm' => out.push(two(d.1)),
+            'd' => out.push(two(d.2)),
+            'e' => out.push(if d.2 < 10 { " ${d.2}" } else { "${d.2}" }),
+            'H' => out.push(hour),
+            'M' => out.push(minute),
+            'S' => out.push(second),
+            'F' => out.push("${d.0}-${two(d.1)}-${two(d.2)}"),
+            'T' => out.push("$hour:$minute:$second"),
+            'Z' => out.push(info.abbrev),
+            's' => out.push("$when"),
+            'a' => out.push(WEEKDAYS[((at.0 % 7 + 7) % 7).to_u64()]),
+            'b' => out.push(MONTHS[d.1 - 1]),
+            'c' => out.push(format("%a %b %d %T %Y", unix, tz)),
+            '%' => out.push("%"),
+            _ => {
+                from = next + 1
+                out.push("%")
+            },
+        }
+    }
+    out
+}

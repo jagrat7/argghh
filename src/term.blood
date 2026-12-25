@@ -1,0 +1,172 @@
+namespace argghh.term
+
+/// Buffers standard output so a whole run is one write. Flush before a prompt or a child process.
+pub struct Out {
+    color: bool = false
+    debug: bool = false
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Set once something could not be written, so the user did not see all of it.
+    broken: bool = false
+}
+
+pub fn Out.flush(mut o: Out) needs { std.sys.Stdio } {
+    if o.buffer.len() == 0 { return }
+    std.sys.Stdio.write_out(o.buffer) catch { std.sys.IoError { .. } => o.broken = true }
+    o.buffer.clear()
+}
+
+pub fn Out.line(mut o: Out, text: str) {
+    o.buffer.push_str(text)
+    o.buffer.push_byte('\n')
+}
+
+pub fn Out.text(mut o: Out, text: str) { o.buffer.push_str(text) }
+
+priv fn styled(on: bool, code: str, text: str) -> str { if on { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+pub fn Out.red(o: Out, t: str) -> str { styled(o.color, "31", t) }
+
+pub fn Out.green(o: Out, t: str) -> str { styled(o.color, "32", t) }
+
+pub fn Out.yellow(o: Out, t: str) -> str { styled(o.color, "33", t) }
+
+pub fn Out.blue(o: Out, t: str) -> str { styled(o.color, "34", t) }
+
+pub fn Out.magenta(o: Out, t: str) -> str { styled(o.color, "35", t) }
+
+pub fn Out.cyan(o: Out, t: str) -> str { styled(o.color, "36", t) }
+
+pub fn Out.bold(o: Out, t: str) -> str { styled(o.color, "1", t) }
+
+/// Gives each repository name its own stable color.
+pub fn Out.hashed(o: Out, name: str) -> str {
+    let hash: u64 = 5381
+    let bytes: [u8] = name
+    for b in bytes { hash = b.to_u64().wrapping_add((hash << 5).wrapping_add(hash)) }
+    styled(o.color, "${hash % 6 + 31}", name)
+}
+
+pub fn Out.operation_text(o: Out, text: str) -> str {
+    let head = o.bold(o.cyan(":: "))
+    if o.color { "$head\u{1b}[1m$text\u{1b}[0m" } else { "$head$text" }
+}
+
+pub fn Out.operation(mut o: Out, text: str) {
+    let line = o.operation_text(text)
+    o.line(line)
+}
+
+pub fn Out.info(mut o: Out, text: str) {
+    let head = o.bold(o.green("==>"))
+    o.line("$head $text")
+}
+
+pub fn Out.warn(mut o: Out, text: str) {
+    let head = o.bold(o.yellow(" -> "))
+    o.line("$head$text")
+}
+
+pub fn Out.error(mut o: Out, text: str) needs { std.sys.Stdio } {
+    o.flush()
+    let head = o.bold(o.red(" -> "))
+    std.sys.Stdio.eprintln("$head$text")
+}
+
+pub fn Out.trace(mut o: Out, text: str) {
+    if o.debug {
+        let head = o.bold(o.yellow("[DEBUG]"))
+        o.line("$head $text")
+    }
+}
+
+/// Bytes as `1.5 KiB`, in the 32-bit arithmetic yay uses.
+pub fn human(size: u64) -> str {
+    let units: [str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let value = size.to_f32()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 6 {
+        value /= 1024.0
+        unit += 1
+    }
+    "${std.text.fmt_f64_fixed_ties_even(value.to_f64(), 1)} ${units[unit]}"
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let have: u64 = 0
+    for _c in text.chars() { have += 1 }
+    if have >= width { text.clone() } else { "$text${std.text.repeat(" ", width - have)}" }
+}
+
+pub fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width { text.clone() } else { "${std.text.repeat(" ", width - text.len())}$text" }
+}
+
+/// A length of time as at most two units, such as `38d8h`.
+pub fn duration(seconds: i64) -> str {
+    let minutes = seconds / 60
+    let days = minutes / 1440
+    let hours = minutes % 1440 / 60
+    let mins = minutes % 60
+    if days > 0 { return if hours > 0 { "${days}d${hours}h" } else { "${days}d" } }
+    if hours > 0 { return if mins > 0 { "${hours}h${mins}m" } else { "${hours}h" } }
+    "${mins}m"
+}
+
+/// How long ago an AUR package changed: red under a day, yellow under a week.
+pub fn Out.age(o: Out, modified: i64, now: i64) -> str {
+    if modified == 0 { return "" }
+    let age = now.wrapping_sub(modified)
+    let tag = "[${duration(age)}]"
+    if age < 86_400 { o.bold(o.red(tag)) } else if age < 604_800 { o.bold(o.yellow(tag)) } else { o.cyan(tag) }
+}
+
+pub fn Out.package_link(o: Out, repo: str, arch: str, name: str, text: str) -> str {
+    if !o.color { return text.clone() }
+    let official = " core core-testing extra extra-testing gnome-unstable kde-unstable multilib multilib-testing testing "
+    let url = if repo == "aur" || repo == "devel" {
+        "https://aur.archlinux.org/packages/$name"
+    } else if official.contains(" $repo ") {
+        "https://archlinux.org/packages/$repo/$arch/$name"
+    } else {
+        return text.clone()
+    }
+    "\u{1b}]8;;$url\u{1b}\\$text\u{1b}]8;;\u{1b}\\"
+}
+
+/// One line from standard input, or `.None` at its end. Reads no further than the newline.
+pub fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut line, 1) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return if line.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(line)) } }
+        if line.byte(line.len() - 1) == '\n' {
+            line.truncate(line.len() - 1)
+            return .Some(std.text.from_utf8_lossy(line))
+        }
+    }
+}
+
+/// Asks a yes or no question. `preset` answers an empty line or `noconfirm`. The end of input means no.
+pub fn Out.confirm(mut o: Out, question: str, preset: bool, noconfirm: bool) -> bool needs { std.sys.Stdio } {
+    if noconfirm { return preset }
+    let choices = if preset { " [Y/n] " } else { " [y/N] " }
+    let prompt = o.operation_text("${o.bold(question)}${o.bold(choices)}")
+    o.text(prompt)
+    o.flush()
+    let .Some(answer) = read_line() else { return false }
+    let reply = answer.trim()
+    if reply == "" { return preset }
+    reply == "y" || reply == "Y" || reply == "yes" || reply == "Yes" || reply == "YES"
+}
+
+/// Asks for a line of text, or takes `answer` when it is set or `noconfirm` is on.
+pub fn Out.ask(mut o: Out, answer: str, noconfirm: bool) -> str needs { std.sys.Stdio } {
+    let head = o.bold(o.green("==> "))
+    o.text(head)
+    if answer != "" || noconfirm {
+        o.line(answer)
+        return answer.clone()
+    }
+    o.flush()
+    read_line() ?? ""
+}

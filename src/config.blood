@@ -1,0 +1,236 @@
+namespace argghh.config
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Path, Number, Flag }
+
+pub struct Setting {
+    key: str
+    lua: str
+    kind: Kind
+    default: str
+}
+
+/// Every saved setting: its name in `config.json`, its name in `init.lua`, its type and default.
+pub const SETTINGS: [Setting; 49] = [
+    Setting { key: "aururl", lua: "aururl", kind: .Text, default: "https://aur.archlinux.org" },
+    Setting { key: "aurrpcurl", lua: "aurrpcurl", kind: .Text, default: "" },
+    Setting { key: "buildDir", lua: "build_dir", kind: .Path, default: "" },
+    Setting { key: "editor", lua: "editor", kind: .Path, default: "" },
+    Setting { key: "editorflags", lua: "editor_flags", kind: .Text, default: "" },
+    Setting { key: "pager", lua: "pager", kind: .Text, default: "" },
+    Setting { key: "makepkgbin", lua: "makepkg_bin", kind: .Path, default: "makepkg" },
+    Setting { key: "makepkgconf", lua: "makepkg_conf", kind: .Path, default: "" },
+    Setting { key: "pacmanbin", lua: "pacman_bin", kind: .Path, default: "pacman" },
+    Setting { key: "pacmanconf", lua: "pacman_conf", kind: .Path, default: "/etc/pacman.conf" },
+    Setting { key: "redownload", lua: "redownload", kind: .Text, default: "no" },
+    Setting { key: "answerclean", lua: "answer_clean", kind: .Text, default: "" },
+    Setting { key: "answerdiff", lua: "answer_diff", kind: .Text, default: "" },
+    Setting { key: "answeredit", lua: "answer_edit", kind: .Text, default: "" },
+    Setting { key: "answerupgrade", lua: "", kind: .Text, default: "" },
+    Setting { key: "gitbin", lua: "git_bin", kind: .Path, default: "git" },
+    Setting { key: "gpgbin", lua: "gpg_bin", kind: .Path, default: "gpg" },
+    Setting { key: "gpgflags", lua: "gpg_flags", kind: .Text, default: "" },
+    Setting { key: "mflags", lua: "mflags", kind: .Text, default: "" },
+    Setting { key: "sortby", lua: "sort_by", kind: .Text, default: "" },
+    Setting { key: "searchby", lua: "search_by", kind: .Text, default: "name-desc" },
+    Setting { key: "gitflags", lua: "git_flags", kind: .Text, default: "" },
+    Setting { key: "removemake", lua: "remove_make", kind: .Text, default: "ask" },
+    Setting { key: "sudobin", lua: "sudo_bin", kind: .Path, default: "sudo" },
+    Setting { key: "sudoflags", lua: "sudo_flags", kind: .Text, default: "" },
+    Setting { key: "version", lua: "", kind: .Text, default: "" },
+    Setting { key: "requestsplitn", lua: "request_split_n", kind: .Number, default: "150" },
+    Setting { key: "completionrefreshtime", lua: "completion_refresh_time", kind: .Number, default: "7" },
+    Setting { key: "maxconcurrentdownloads", lua: "max_concurrent_downloads", kind: .Number, default: "1" },
+    Setting { key: "bottomup", lua: "bottom_up", kind: .Flag, default: "true" },
+    Setting { key: "sudoloop", lua: "sudo_loop", kind: .Flag, default: "false" },
+    Setting { key: "devel", lua: "devel", kind: .Flag, default: "false" },
+    Setting { key: "cleanAfter", lua: "clean_after", kind: .Flag, default: "false" },
+    Setting { key: "keepSrc", lua: "keep_src", kind: .Flag, default: "false" },
+    Setting { key: "provides", lua: "provides", kind: .Flag, default: "true" },
+    Setting { key: "pgpfetch", lua: "pgp_fetch", kind: .Flag, default: "true" },
+    Setting { key: "cleanmenu", lua: "clean_menu", kind: .Flag, default: "true" },
+    Setting { key: "diffmenu", lua: "diff_menu", kind: .Flag, default: "true" },
+    Setting { key: "editmenu", lua: "edit_menu", kind: .Flag, default: "false" },
+    Setting { key: "combinedupgrade", lua: "combined_upgrade", kind: .Flag, default: "true" },
+    Setting { key: "useask", lua: "use_ask", kind: .Flag, default: "false" },
+    Setting { key: "batchinstall", lua: "batch_install", kind: .Flag, default: "false" },
+    Setting { key: "singlelineresults", lua: "single_line_results", kind: .Flag, default: "false" },
+    Setting { key: "separatesources", lua: "separate_sources", kind: .Flag, default: "true" },
+    Setting { key: "debug", lua: "debug", kind: .Flag, default: "false" },
+    Setting { key: "rpc", lua: "rpc", kind: .Flag, default: "true" },
+    Setting { key: "doubleconfirm", lua: "double_confirm", kind: .Flag, default: "true" },
+    Setting { key: "review", lua: "review", kind: .Text, default: "once" },
+    Setting { key: "rebuild", lua: "rebuild", kind: .Text, default: "no" },
+]
+
+pub struct Config {
+    values: Vec<str>
+    mode: argghh.args.Mode = .Any
+    noconfirm: bool = false
+    save: bool = false
+}
+
+pub fn Config.defaults() -> Config { Config { values: [s.default.clone() for s in SETTINGS] } }
+
+priv fn slot(key: str) -> u64 {
+    for i in 0..SETTINGS.len() { if SETTINGS[i].key == key { return i } }
+    SETTINGS.len()
+}
+
+pub fn Config.text(c: Config, key: str) -> str { c.values[slot(key)].clone() }
+
+pub fn Config.on(c: Config, key: str) -> bool { c.values[slot(key)] == "true" }
+
+pub fn Config.number(c: Config, key: str) -> i64 { std.num.parse_i64(c.values[slot(key)]) ?? 0 }
+
+pub fn Config.set(mut c: Config, key: str, value: str) { c.values[slot(key)] = value.clone() }
+
+priv fn truthy(value: str) -> str {
+    match value {
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => "false",
+        _ => "true",
+    }
+}
+
+priv fn is_number(value: str) -> bool {
+    let parsed: Option<i64> = try std.num.parse_i64(value)
+    parsed.is_some()
+}
+
+/// Applies one command-line option. False when it belongs to pacman instead.
+priv fn Config.apply(mut c: Config, name: str, value: str) -> bool {
+    let renamed: [(str, str); 11] = [
+        ("afterclean", "cleanAfter"), ("cleanafter", "cleanAfter"), ("keepsrc", "keepSrc"),
+        ("builddir", "buildDir"), ("makepkg", "makepkgbin"), ("pacman", "pacmanbin"),
+        ("git", "gitbin"), ("gpg", "gpgbin"), ("sudo", "sudobin"), ("config", "pacmanconf"),
+        ("completioninterval", "completionrefreshtime"),
+    ]
+    let fixed: [(str, str, str); 20] = [
+        ("topdown", "bottomup", "false"), ("bottomup", "bottomup", "true"),
+        ("singlelineresults", "singlelineresults", "true"), ("doublelineresults", "singlelineresults", "false"),
+        ("redownload", "redownload", "yes"), ("redownloadall", "redownload", "all"),
+        ("noredownload", "redownload", "no"), ("rebuild", "rebuild", "yes"), ("rebuildall", "rebuild", "all"),
+        ("rebuildtree", "rebuild", "tree"), ("norebuild", "rebuild", "no"), ("noanswerclean", "answerclean", ""),
+        ("noanswerdiff", "answerdiff", ""), ("noansweredit", "answeredit", ""),
+        ("noanswerupgrade", "answerupgrade", ""), ("nomakepkgconf", "makepkgconf", ""),
+        ("removemake", "removemake", "yes"), ("noremovemake", "removemake", "no"),
+        ("askremovemake", "removemake", "ask"), ("askyesremovemake", "removemake", "askyes"),
+    ]
+    match name {
+        "a" | "aur" => {
+            c.mode = .Aur
+            return true
+        },
+        "N" | "repo" => {
+            c.mode = .Repo
+            return true
+        },
+        "save" => {
+            c.save = truthy(value) == "true"
+            return true
+        },
+        "noconfirm" => {
+            c.noconfirm = truthy(value) == "true"
+            return true
+        },
+        _ => {},
+    }
+    for f in fixed {
+        if f.0 == name {
+            c.set(f.1, f.2)
+            return true
+        }
+    }
+    let key = name.clone()
+    for r in renamed { if r.0 == name { key = r.1.clone() } }
+    let at = slot(key)
+    if at == SETTINGS.len() || name == "version" || name == "pager" || name == "rpc" || name == "doubleconfirm" { return false }
+    match SETTINGS[at].kind {
+        .Flag => c.values[at] = truthy(value),
+        .Number => if is_number(value) { c.values[at] = value.clone() },
+        _ => c.values[at] = value.clone(),
+    }
+    name != "debug" || !c.on("debug")
+}
+
+pub fn Config.take_options(mut c: Config, mut a: argghh.args.Args) {
+    let used: Vec<str> = []
+    for o in a.options { if c.apply(o.name, o.values[o.values.len() - 1]) { used.push(o.name.clone()) } }
+    for name in used { a.remove(name) }
+    let url = c.text("aururl")
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    c.set("aururl", url)
+    let rpc = c.text("aurrpcurl")
+    if rpc == "" {
+        c.set("aurrpcurl", "$url/rpc?")
+    } else if !rpc.ends_with("?") {
+        while rpc.ends_with("/") { rpc = rpc[..rpc.len() - 1].clone() }
+        c.set("aurrpcurl", if rpc.ends_with("/rpc") { "$rpc?" } else { "$rpc/rpc?" })
+    }
+}
+
+priv fn is_name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Replaces `$NAME` and `${NAME}` with the environment's values.
+pub fn expand_env(text: str) -> str needs { std.sys.Env } {
+    if !text.contains("$$") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '$' || at + 1 == text.len() {
+            let start = at
+            at += 1
+            while at < text.len() && text.byte(at) != '$' { at += 1 }
+            out.push(text[start..at])
+            continue
+        }
+        let braced = text.byte(at + 1) == '{'
+        let start = if braced { at + 2 } else { at + 1 }
+        let end = start
+        while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+        out.push(std.sys.Env.var(text[start..end].clone()) ?? "")
+        let closed = braced && end < text.len() && text.byte(end) == '}'
+        at = if closed { end + 1 } else { std.num.max(end, at + 1) }
+    }
+    out
+}
+
+/// Expands variables in every setting, and a leading `~/` in those that are paths.
+pub fn Config.expand(mut c: Config) needs { std.sys.Env } {
+    for i in 0..SETTINGS.len() {
+        let value = expand_env(c.values[i])
+        if SETTINGS[i].kind == .Path && value.starts_with("~/") {
+            value = std.path.join(std.sys.Env.var("HOME") ?? "", value[2..].clone())
+        }
+        c.values[i] = move value
+    }
+}
+
+pub fn Config.read_json(mut c: Config, text: str) fails { std.json.Bad } {
+    let doc = std.json.Value.parse(text)?
+    for i in 0..SETTINGS.len() {
+        let .Some(v) = doc.get_view(SETTINGS[i].key) else { continue }
+        if v.as_str() is .Some(s) {
+            c.values[i] = s.clone()
+        } else if v.as_bool() is .Some(b) {
+            c.values[i] = if b { "true" } else { "false" }
+        } else if v.as_i64() is .Some(n) {
+            c.values[i] = "$n"
+        }
+    }
+}
+
+pub fn Config.to_json(c: Config) -> str {
+    let out = "{"
+    for i in 0..SETTINGS.len() {
+        let value = match SETTINGS[i].kind {
+            .Text | .Path => std.json.encode(c.values[i]),
+            .Flag => if c.values[i] == "true" { "true" } else { "false" },
+            .Number => "${c.number(SETTINGS[i].key)}",
+        }
+        out.push(if i == 0 { "\n" } else { ",\n" })
+        out.push("\t\"${SETTINGS[i].key}\": $value")
+    }
+    out.push("\n}\n")
+    out
+}

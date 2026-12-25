@@ -1,0 +1,101 @@
+/// Ranks search results the way yay does: name similarity, description similarity, popularity.
+namespace argghh.score
+
+/// Scores texts against one search. It keeps its buffers, so scoring doesn't allocate.
+pub struct Ranker {
+    search: str
+    letters: Vec<u64>
+    is_ascii: bool
+    taken: std.bytes.Bytes = std.bytes.Bytes.new()
+    ours: Vec<u64> = []
+    theirs: Vec<u64> = []
+}
+
+priv fn scalars(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in text.chars() { out.push(c.to_u64()) }
+    out
+}
+
+pub fn ranker(search: str) -> Ranker {
+    let letters: Vec<u64> = scalars(search)
+    Ranker { search: search.clone(), is_ascii: letters.len() == search.len(), letters }
+}
+
+/// Where the letters of `a` are that `b` has nearby. Each letter of `b` counts once.
+priv fn matching<T: Eq>(a: [T], b: [T], reach: u64, mut taken: std.bytes.Bytes, mut common: Vec<u64>) {
+    common.clear()
+    taken.clear()
+    taken.resize(b.len(), 0)
+    for i in 0..a.len() {
+        let from = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.min(i + reach + 1, b.len()) {
+            if a[i] == b[j] && taken.byte(j) == 0 {
+                common.push(i)
+                taken.set(j, 1)
+                break
+            }
+        }
+        if common.len() == b.len() { return }
+    }
+}
+
+/// Jaro-Winkler similarity of two texts, from 0 to 1.
+priv fn compare<T: Eq>(x: [T], y: [T], mut taken: std.bytes.Bytes, mut ours: Vec<u64>, mut theirs: Vec<u64>) -> f64 {
+    let prefix: u64 = 0
+    while prefix < 4 && prefix < x.len() && prefix < y.len() && x[prefix] == y[prefix] { prefix += 1 }
+    let jaro = if x.len() == 0 && y.len() == 0 { 1.0 } else if x.len() == 0 || y.len() == 0 { 0.0 } else {
+        let reach = std.num.max(x.len(), y.len()) / 2
+        matching(x, y, reach, mut taken, mut ours)
+        matching(y, x, reach, mut taken, mut theirs)
+        if ours.len() == 0 || theirs.len() == 0 { 0.0 } else {
+            let swapped: u64 = 0
+            for i in 0..std.num.min(ours.len(), theirs.len()) { if x[ours[i]] != y[theirs[i]] { swapped += 1 } }
+            let hits = ours.len().to_f64()
+            (hits / x.len().to_f64() + theirs.len().to_f64() / y.len().to_f64() + (ours.len() - swapped / 2).to_f64() / hits) / 3.0
+        }
+    }
+    jaro + 0.1 * prefix.to_f64() * (1.0 - jaro)
+}
+
+/// How much `text` is like the search, from 0 to 1. Capital letters outside ASCII are still made small here.
+pub fn Ranker.similarity(mut r: Ranker, text: [u8]) -> f64 {
+    let wide = !r.is_ascii
+    for b in text { if b >= 128 { wide = true } }
+    if !wide { return compare(text, r.search, mut r.taken, mut r.ours, mut r.theirs) }
+    let letters: Vec<u64> = scalars(std.text.lower(std.text.from_utf8_lossy(text)))
+    compare(letters, r.letters, mut r.taken, mut r.ours, mut r.theirs)
+}
+
+priv fn aur_popularity(votes: i64, popularity: f64) -> f64 {
+    let by_votes = 1.0 - 30.0 / (30.0 + votes.to_f64())
+    if popularity <= 0.0 { return by_votes }
+    (by_votes + 1.0 - 0.5 / (0.5 + popularity)) / 2.0
+}
+
+/// Takes texts that are already lowercase, and what a package provides line by line.
+pub fn Ranker.package(mut r: Ranker, name: [u8], description: [u8], provides: [u8], votes: Option<i64>, popularity: f64) -> f64 {
+    if name.eq(r.search) { return 1.0 }
+    let by_name = r.similarity(name)
+    let at: u64 = 0
+    while at < provides.len() {
+        let eol = provides.find_byte(at, provides.len(), '\n')
+        by_name = std.num.max(by_name, r.similarity(provides[at..eol]) * 0.8)
+        at = eol + 1
+    }
+    let by_description = r.similarity(description)
+    let liked = match votes {
+        .Some(v) => aur_popularity(v, popularity),
+        .None => 1.0,
+    }
+    by_name * 0.35 + by_description * 0.15 + liked * 0.5
+}
+
+/// Added to a score so repositories sort in `pacman.conf` order, with exact names above them all.
+pub fn source_bonus(position: Option<u64>, repos: u64, score: f64) -> f64 {
+    let base = match position {
+        .Some(i) => if repos <= 1 { 45.0 } else { 45.0 - i.to_f64() * (40.0 / (repos - 1).to_f64()) },
+        .None => 0.0,
+    }
+    if score == 1.0 { 50.0 + base / 45.0 } else { base }
+}

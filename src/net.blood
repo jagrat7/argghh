@@ -1,0 +1,321 @@
+/// HTTP through the system's libcurl, opened only when a command needs the network.
+namespace argghh.net
+
+pub struct Reply {
+    status: i64 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    error: str = ""
+}
+
+pub struct Request {
+    url: str
+    form: str = ""
+    cookie: str = ""
+    /// Speaks Git's protocol: `form` is a command for `git-upload-pack`.
+    git: bool = false
+}
+
+pub shareable extern service C {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn fdopen(fd: i32, mode: std.ffi.CStr) -> u64 = "fdopen";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn fwrite(@ptr bytes: [u8], size: u64, count: u64, file: u64) -> u64 = "fwrite";
+    fn fflush(file: u64) -> i32 = "fflush";
+    fn close(fd: i32) -> i32 = "close";
+    fn fclose(file: u64) -> i32 = "fclose";
+    fn setlocale(category: i32, name: std.ffi.CStr) -> u64 = "setlocale";
+    fn regcomp(@ptr mut compiled: [u64], text: std.ffi.CStr, flags: i32) -> i32 = "regcomp";
+    fn regexec(@ptr compiled: [u64], @ptr text: [u8], count: u64, @ptr mut span: [i32], flags: i32) -> i32 = "regexec";
+    fn regfree(@ptr mut compiled: [u64]) = "regfree";
+    fn memcpy(@ptr mut to: [u64], from: u64, count: u64) -> u64 = "memcpy";
+}
+
+pub shareable extern service Curl {
+    @indirect fn create(f: u64) -> u64;
+    @indirect fn option(f: u64, easy: u64, option: i32, value: u64) -> i32;
+    @indirect fn option_text(f: u64, easy: u64, option: i32, value: std.ffi.CStr) -> i32;
+    @indirect fn info(f: u64, easy: u64, info: i32, @ptr mut out: [i64]) -> i32;
+    @indirect fn add_line(f: u64, list: u64, line: std.ffi.CStr) -> u64;
+    @indirect fn attach(f: u64, multi: u64, easy: u64) -> i32;
+    @indirect fn perform(f: u64, multi: u64, @ptr mut running: [i32]) -> i32;
+    @indirect fn poll(f: u64, multi: u64, extra: u64, count: u32, timeout_ms: i32, ready: u64) -> i32;
+    @indirect fn message(f: u64, multi: u64, @ptr mut left: [i32]) -> u64;
+    @indirect fn release(f: u64, handle: u64) -> i32;
+    @indirect fn describe(f: u64, code: i32) -> std.ffi.CStr;
+}
+
+const OPT_FILE: i32 = 10001
+const OPT_URL: i32 = 10002
+const OPT_COPYPOSTFIELDS: i32 = 10165
+const OPT_USERAGENT: i32 = 10018
+const OPT_COOKIE: i32 = 10022
+const OPT_COOKIEFILE: i32 = 10031
+const OPT_HTTPHEADER: i32 = 10023
+const OPT_LOW_SPEED_LIMIT: i32 = 19
+const OPT_LOW_SPEED_TIME: i32 = 20
+const MULTI_MAX_HOST_CONNECTIONS: i32 = 7
+const MULTI_MAX_STREAMS: i32 = 16
+/// At most this many connections to one server, and requests at a time on each.
+const CONNECTIONS: u64 = 4
+const STREAMS: u64 = 16
+const OPT_ENCODING: i32 = 10102
+const OPT_PROTOCOLS: i32 = 10318
+const OPT_REDIRECT_PROTOCOLS: i32 = 10319
+const OPT_MAX_SIZE: i32 = 30117
+const MAX_REPLY: u64 = 536_870_912
+const OPT_PROXY: i32 = 10004
+const OPT_HEADER: i32 = 42
+const OPT_FOLLOW: i32 = 52
+const OPT_NOSIGNAL: i32 = 99
+const OPT_TIMEOUT_MS: i32 = 155
+const OPT_CONNECT_TIMEOUT_MS: i32 = 156
+const OPT_PIPEWAIT: i32 = 237
+const INFO_STATUS: i32 = 2097154
+const RTLD_NOW: i32 = 2
+const TIMEOUT_MS: u64 = 30_000
+const FAILED_INIT: i32 = 2
+
+@derive(Copy)
+struct Transfer {
+    easy: u64
+    file: u64
+    fd: i32
+    lines: u64 = 0
+}
+
+pub fn failed(r: Reply) -> bool { r.error != "" || r.status < 200 || r.status >= 300 }
+
+pub fn Reply.problem(r: Reply) -> str { if r.error != "" { r.error.clone() } else { "HTTP status ${r.status}" } }
+
+/// Bytes that other programs can read as a file, although they are only in this program's memory.
+/// Nothing is left behind when the program ends, however it ends.
+@derive(Copy)
+pub struct Kept {
+    file: u64
+    fd: i32
+}
+
+pub fn keep(bytes: std.bytes.Bytes) -> Option<Kept> needs { C } {
+    let fd = C.memfd_create(c"argh", 1)
+    if fd < 0 { return .None }
+    let kept = Kept { fd, file: C.fdopen(fd, c"w") }
+    if kept.file != 0 && C.fwrite(bytes.view_of(), 1, bytes.len(), kept.file) == bytes.len() && C.fflush(kept.file) == 0 { return .Some(kept) }
+    kept.drop()
+    .None
+}
+
+pub fn Kept.path(k: Kept) -> str needs { std.sys.Process } { "/proc/${std.sys.Process.pid()}/fd/${k.fd}" }
+
+pub fn Kept.drop(k: Kept) needs { C } { shut(k.file, k.fd) }
+
+/// A request that was started. Its number is only good in the session that started it.
+@derive(Copy, Eq)
+pub struct Ticket { easy: u64 = 0 }
+
+/// libcurl, its open connections and the requests on their way. Requests only move while `step` or `fetch` runs.
+/// One thread at a time may use a session.
+pub struct Session {
+    library: u64 = 0
+    multi: u64 = 0
+    agent: str = ""
+    proxy: str = ""
+    going: Vec<Transfer> = []
+    ended: Map<u64, i32> = Map.new()
+}
+
+/// Opens libcurl. Requests in one session share its connections, which saves a TLS handshake each.
+pub fn open(agent: str, proxy: str) -> Session needs { C, Curl } {
+    let library = C.dlopen(c"libcurl.so.4", RTLD_NOW)
+    if library == 0 { return Session {} }
+    for name in [
+        c"curl_global_init", c"curl_multi_init", c"curl_multi_setopt", c"curl_multi_add_handle", c"curl_multi_remove_handle", c"curl_multi_perform",
+        c"curl_multi_poll", c"curl_multi_info_read", c"curl_multi_cleanup", c"curl_easy_init", c"curl_easy_setopt", c"curl_easy_getinfo",
+        c"curl_easy_strerror", c"curl_easy_cleanup", c"curl_slist_append", c"curl_slist_free_all",
+    ] {
+        if C.dlsym(library, name) == 0 { return Session {} }
+    }
+    let _ = Curl.release(C.dlsym(library, c"curl_global_init"), 3)
+    let multi = Curl.create(C.dlsym(library, c"curl_multi_init"))
+    let limit = C.dlsym(library, c"curl_multi_setopt")
+    let _ = Curl.option(limit, multi, MULTI_MAX_HOST_CONNECTIONS, CONNECTIONS)
+    let _ = Curl.option(limit, multi, MULTI_MAX_STREAMS, STREAMS)
+    Session { library, multi, agent: agent.clone(), proxy: proxy.clone() }
+}
+
+/// Runs every request at once in a session of its own, and answers in the same order.
+pub fn fetch_all(requests: Vec<Request>, agent: str, proxy: str) -> Vec<Reply> needs { C, Curl, std.sys.Fs, std.sys.Clock } {
+    let session = open(agent, proxy)
+    let replies = session.fetch(requests, { _ => true })
+    session.close()
+    replies
+}
+
+/// Runs every request at once and answers in the same order. Lookups cut off by the network get two more tries.
+/// `meanwhile` runs whenever something arrived, and can start more requests. When it answers false, all of this is given up.
+pub fn Session.fetch(mut s: Session, requests: Vec<Request>, meanwhile: (mut Session) -> bool) -> Vec<Reply> needs { C, Curl, std.sys.Fs, std.sys.Clock } {
+    let replies: Vec<Reply> = [Reply {} for _r in requests]
+    let left: Vec<u64> = [i for i in 0..requests.len()]
+    for attempt in 0..=2 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(attempt.to_i64() * 300)) }
+        let tickets: Vec<Ticket> = [s.start(requests[i]) for i in left]
+        let wanted = true
+        while wanted && tickets.any({ t => !s.is_done(t) }) {
+            s.step()
+            wanted = meanwhile(mut s)
+        }
+        let again: Vec<u64> = []
+        for k in 0..left.len() {
+            let i = left[k]
+            replies[i] = s.take(tickets[k])
+            if replies[i].error != "" && requests[i].form == "" { again.push(i) }
+        }
+        left = move again
+        if left.len() == 0 || s.library == 0 || !wanted { break }
+    }
+    replies
+}
+
+/// Sends a request without waiting for the answer.
+pub fn Session.start(mut s: Session, r: Request) -> Ticket needs { C, Curl } {
+    if s.library == 0 || s.multi == 0 { return Ticket {} }
+    let option = C.dlsym(s.library, c"curl_easy_setopt")
+    let fd = C.memfd_create(c"argh", 1)
+    let t = Transfer { easy: Curl.create(C.dlsym(s.library, c"curl_easy_init")), file: if fd < 0 { 0 } else { C.fdopen(fd, c"w") }, fd }
+    if t.easy == 0 || t.file == 0 {
+        s.free(t)
+        return Ticket {}
+    }
+    provide { std.mem.Arena } {
+        let numbers: [(i32, u64); 8] = [
+            (OPT_MAX_SIZE, MAX_REPLY),
+            (OPT_FILE, t.file), (OPT_NOSIGNAL, 1),
+            (OPT_CONNECT_TIMEOUT_MS, TIMEOUT_MS), (OPT_PIPEWAIT, 1),
+            if r.git { (OPT_LOW_SPEED_LIMIT, 1) } else { (OPT_TIMEOUT_MS, TIMEOUT_MS) },
+            (OPT_LOW_SPEED_TIME, TIMEOUT_MS / 1000),
+            if r.form == "" || r.git { (OPT_FOLLOW, 1) } else { (OPT_HEADER, 1) },
+        ]
+        for n in numbers { let _ = Curl.option(option, t.easy, n.0, n.1) }
+        let texts: Vec<(i32, str)> = [
+            (OPT_URL, r.url.clone()), (OPT_USERAGENT, s.agent.clone()), (OPT_ENCODING, ""),
+            (OPT_PROTOCOLS, "http,https"), (OPT_REDIRECT_PROTOCOLS, if r.url.starts_with("https:") { "https" } else { "http,https" }),
+        ]
+        if r.form != "" { texts.push((OPT_COPYPOSTFIELDS, r.form.clone())) }
+        if r.cookie != "" { texts.push((OPT_COOKIE, r.cookie.clone())) }
+        if s.proxy != "" { texts.push((OPT_PROXY, s.proxy.clone())) }
+        for x in texts {
+            let value = std.ffi.CStr.from_str(x.1) catch { std.Malformed { .. } => c"" }
+            let _ = Curl.option_text(option, t.easy, x.0, value)
+        }
+        if r.git {
+            let add = C.dlsym(s.library, c"curl_slist_append")
+            for line in [c"Git-Protocol: version=2", c"Content-Type: application/x-git-upload-pack-request", c"Accept: application/x-git-upload-pack-result"] {
+                t.lines = Curl.add_line(add, t.lines, line)
+            }
+            let _ = Curl.option(option, t.easy, OPT_HTTPHEADER, t.lines)
+        }
+    }
+    if Curl.attach(C.dlsym(s.library, c"curl_multi_add_handle"), s.multi, t.easy) != 0 {
+        s.free(t)
+        return Ticket {}
+    }
+    s.going.push(t)
+    let running: [i32; 1] = [0]
+    let _ = Curl.perform(C.dlsym(s.library, c"curl_multi_perform"), s.multi, mut running)
+    Ticket { easy: t.easy }
+}
+
+pub fn Session.is_done(s: Session, t: Ticket) -> bool { t.easy == 0 || s.ended.contains(t.easy) }
+
+/// Moves every request forward, waiting a tenth of a second at most for the network.
+pub fn Session.step(mut s: Session) needs { C, Curl } {
+    let running: [i32; 1] = [0]
+    let perform = C.dlsym(s.library, c"curl_multi_perform")
+    if s.note_ended() { return }
+    let _ = Curl.poll(C.dlsym(s.library, c"curl_multi_poll"), s.multi, 0, 0, 100, 0)
+    if Curl.perform(perform, s.multi, mut running) != 0 { for t in s.going { s.ended.insert(t.easy, FAILED_INIT) } }
+    let _ = s.note_ended()
+}
+
+/// Notes which requests ended, and whether any did.
+priv fn Session.note_ended(mut s: Session) -> bool needs { C, Curl } {
+    let next_message = C.dlsym(s.library, c"curl_multi_info_read")
+    let any = false
+    loop {
+        let left: [i32; 1] = [0]
+        let at = Curl.message(next_message, s.multi, mut left)
+        if at == 0 { return any }
+        let message: [u64; 3] = [0; 3]
+        let _ = C.memcpy(mut message, at, 24)
+        s.ended.insert(message[1], message[2].to_u32().to_i32())
+        any = true
+    }
+}
+
+/// The answer to a request, which is forgotten afterwards. One that hasn't ended is given up.
+pub fn Session.take(mut s: Session, ticket: Ticket) -> Reply needs { C, Curl, std.sys.Fs } {
+    let .Some(at) = s.going.find_index({ t => t.easy == ticket.easy }) else {
+        return Reply { error: if s.library == 0 { "libcurl.so.4 could not be opened, or is too old" } else { "out of memory or file descriptors" } }
+    }
+    let t = s.going[at]
+    let _ = s.going.swap_remove(at) catch { NotFound { .. } => t }
+    let reply = Reply {}
+    let _ = C.fflush(t.file)
+    match s.ended.remove(t.easy) {
+        .None => reply.error = "given up",
+        .Some(0) => {
+            let status: [i64; 1] = [0]
+            let _ = Curl.info(C.dlsym(s.library, c"curl_easy_getinfo"), t.easy, INFO_STATUS, mut status)
+            reply.status = status[0]
+            std.sys.Fs.read_into("/proc/self/fd/${t.fd}", mut reply.body) catch {
+                std.sys.IoError { .. } => reply.error = "the reply could not be read"
+            }
+        },
+        .Some(code) => reply.error = Curl.describe(C.dlsym(s.library, c"curl_easy_strerror"), code).to_str() ?? "transfer failed",
+    }
+    let _ = Curl.attach(C.dlsym(s.library, c"curl_multi_remove_handle"), s.multi, t.easy)
+    s.free(t)
+    reply
+}
+
+priv fn Session.free(s: Session, t: Transfer) needs { C, Curl } {
+    if t.easy != 0 { let _ = Curl.release(C.dlsym(s.library, c"curl_easy_cleanup"), t.easy) }
+    if t.lines != 0 { let _ = Curl.release(C.dlsym(s.library, c"curl_slist_free_all"), t.lines) }
+    shut(t.file, t.fd)
+}
+
+/// Closes a stream over `fd`, or `fd` alone when the stream could not be made.
+priv fn shut(file: u64, fd: i32) needs { C } { if file != 0 { let _ = C.fclose(file) } else if fd >= 0 { let _ = C.close(fd) } }
+
+/// Gives up what is still on its way and closes the connections.
+pub fn Session.close(mut s: Session) needs { C, Curl } {
+    if s.library == 0 { return }
+    for t in s.going {
+        let _ = Curl.attach(C.dlsym(s.library, c"curl_multi_remove_handle"), s.multi, t.easy)
+        s.free(t)
+    }
+    let _ = Curl.release(C.dlsym(s.library, c"curl_multi_cleanup"), s.multi)
+    s = Session {}
+}
+
+/// Percent-encodes `text` for a query string or a form body.
+pub fn encode(text: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for b in bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            || b == '.'
+            || b == '~'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

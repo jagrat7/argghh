@@ -1,0 +1,86 @@
+/// The plan of an install: its order, and what goes when a package is left out.
+namespace argghh.graph
+
+struct Link { child: str, parent: str, wants: str }
+
+struct Drawn {
+    graph: Graph = Graph {}
+    links: Vec<Link> = []
+}
+
+/// Installed packages have version 1, and the plan has version 2 of them. New ones have only that.
+priv fn draw_graph(mut random: std.Tape) -> Drawn {
+    let d = Drawn {}
+    for _ in 0..random.pick(12) + 1 {
+        let link = Link { child: "n${random.pick(6)}", parent: "n${random.pick(6)}", wants: ["", ">=1", ">=2"][random.pick(3)].clone() }
+        if d.links.any({ l => l.child == link.child && l.parent == link.parent }) || !d.graph.need(link.child, link.parent) { continue }
+        d.links.push(link.clone())
+    }
+    for name in d.graph.names() {
+        let is_upgrade = random.bool()
+        let reasons: [Reason; 3] = [.Explicit, .Dep, .MakeDep]
+        // What nothing needs was asked for.
+        let reason = if d.graph.wanted_by(name).len() == 0 { Reason.Explicit } else { reasons[random.pick(3)] }
+        d.graph.set(name, Info { source: .Aur, reason, version: "2", have: if is_upgrade { "1" } else { "" }, upgrade: is_upgrade })
+        if random.pick(3) == 0 { d.graph.provide_name("virtual-$name=2", name) }
+    }
+    for l in d.links { if l.wants != "" { d.graph.pin(l.parent, argghh.dep.parse("${l.child}${l.wants}")) } }
+    d
+}
+
+/// Whether the installed version is good enough, so that the new one can be left out.
+priv fn is_enough(g: Graph, l: Link) -> bool { (g.info(l.child) ?? Info { source: .Missing, reason: .Dep }).have != "" && l.wants != ">=2" }
+
+test "every package is installed after what it needs, and none is left out" (seed: u64, mut random: std.Tape) {
+    let d = draw_graph(mut random)
+    let depth: Map<str, u64> = Map.new()
+    let layers = d.graph.layers()
+    for i in 0..layers.len() { for n in layers[i] { 
+        assert depth.lookup(n.name) == .None
+        depth.insert(n.name.clone(), i)
+    } }
+    assert depth.len() == d.graph.len()
+    for l in d.links { assert (depth.lookup(l.child) ?? 0) > (depth.lookup(l.parent) ?? 99) }
+}
+
+test "leaving a package out takes with it what can't work or isn't needed, and nothing else" (seed: u64, mut random: std.Tape) {
+    let d = draw_graph(mut random)
+    let names = d.graph.names()
+    if names.len() == 0 { return }
+    let out = names[random.pick(names.len())].clone()
+    let left = d.graph.clone()
+    let removed = left.prune(out)
+    assert removed.contains(out)
+    for n in names { assert left.has(n) != removed.contains(n) }
+    // What stays still has everything it needs: in the plan, or installed in a version that is good enough.
+    for l in d.links { if left.has(l.parent) { assert left.has(l.child) || is_enough(d.graph, l) } }
+    for n in left.names() {
+        let i = left.info(n) ?? Info { source: .Missing, reason: .Dep }
+        assert i.reason == .Explicit || i.upgrade || left.wanted_by(n).len() > 0
+        for parent in left.wanted_by(n) { assert left.has(parent) }
+    }
+    // What went had a reason to: something it needs went, or everything that needed it did.
+    for n in removed {
+        if n == out { continue }
+        let broken = d.links.any({ l => l.parent == n && removed.contains(l.child) && !is_enough(d.graph, l) })
+        let users = d.links.filter({ l => l.child == n })
+        let i = d.graph.info(n) ?? Info { source: .Missing, reason: .Dep }
+        let is_wanted = i.reason == .Explicit || i.upgrade
+        assert broken || (!is_wanted && users.len() > 0 && !users.any({ l => !removed.contains(l.parent) }))
+    }
+}
+
+test "the strongest reason wins in any order, and an upgrade stays one" (seed: u64, mut random: std.Tape) {
+    let reasons: [Reason; 4] = [.Explicit, .Dep, .MakeDep, .CheckDep]
+    let g = Graph {}
+    let best: u64 = 4
+    let is_upgrade = random.bool()
+    if is_upgrade { g.set("a", Info { source: .Sync, reason: .Dep, upgrade: true }) }
+    for _ in 0..random.pick(5) + 1 {
+        let i = random.pick(4)
+        best = std.num.min(best, i)
+        g.offer("a", Info { source: .Aur, reason: reasons[i] })
+    }
+    let got = g.info("a") ?? Info { source: .Missing, reason: .CheckDep }
+    assert if is_upgrade { got.upgrade } else { got.reason == reasons[best] }
+}

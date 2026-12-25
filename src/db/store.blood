@@ -1,0 +1,444 @@
+namespace argghh.db
+
+@derive(Copy, Eq)
+pub struct Ref {
+    repo: u64
+    at: u64
+}
+
+/// The configured sync databases, in `pacman.conf` order. A database in `problems` is empty here.
+pub linear struct Repos {
+    problems: Vec<str>
+    names: Vec<str>
+    usages: Vec<Vec<str>>
+    maps: Vec<std.ReadMap>
+}
+
+pub struct Corrupt { repo: str }
+
+priv fn unpack(path: str, raw: std.Vec<u8>) -> Vec<u8> needs { std.sys.Process } fails { Malformed } {
+    let limit: u64 = 1_073_741_824
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        return std.compress.gzip.decompress(raw, limit) catch { _ => fail Malformed { what: "bad gzip data" } }
+    }
+    if raw.len() >= 4 && raw[0] == 0x28 && raw[1] == 0xb5 && raw[2] == 0x2f && raw[3] == 0xfd {
+        return std.compress.zstd.decompress(raw, limit) catch {
+            _ => fail Malformed { what: "bad zstd data" }
+        }
+    }
+    if raw.len() > 262 && raw.view_of()[257..262].eq("ustar") { return raw.clone() }
+    let cmd = std.sys.argv_command(["bsdtar", "-cf", "-", "--format=ustar", "@$path"])
+    cmd.stdout = .Capture
+    let done = std.sys.run_bytes(cmd, limit) catch { _ => fail Malformed { what: "unknown compression" } }
+    if !(done.status is .Code(0)) { fail Malformed { what: "unknown compression" } }
+    done.stdout.clone()
+}
+
+/// A number that is different after every start of the machine. 0 when it isn't known.
+priv fn boot_id() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch { _ => return 0 }
+    let digits = text.trim().replace("-", "")
+    if digits.len() == 32 { std.num.parse_u64_radix(digits[..16], 16) ?? 0 } else { 0 }
+}
+
+/// Whether an index can be used. Indexes are saved without waiting for the disk, so one from before the machine was
+/// last started could be damaged. Its checksum is compared once, and the header then says so.
+priv fn is_trusted(d: [u8], path: str, stamp: Stamp, boot: u64) -> bool needs { std.sys.Fs } {
+    if !is_current(d, stamp) { return false }
+    if boot != 0 && boot_of(d) == boot { return true }
+    if !is_whole(d) { return false }
+    if boot == 0 { return true }
+    let mark = std.bytes.Bytes.new()
+    mark.push_u64_le(boot)
+    let file = std.sys.Fs.open(path, .ReadWrite) catch { std.sys.IoError { .. } => return true }
+    let _ = try std.sys.Fs.write_at(file, BOOT, mark)
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
+/// Builds the index of one database and saves it for the next run.
+priv fn rebuild(path: str, index_path: str, stamp: Stamp, boot: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { Malformed } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Malformed { what: "the file could not be opened" } }
+    let built = build(unpack(path, raw)?, stamp)?
+    built.put_u64_le(BOOT, boot)
+    std.sys.Fs.write_atomic(index_path, built) catch { std.sys.IoError { .. } => {} }
+    built
+}
+
+/// Opens every repository. Problems are kept in the answer, and count as an empty repository.
+pub fn open(repos: Vec<argghh.pacconf.Repo>, db_path: str, cache_dir: str) -> Repos from {} needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let damaged: Vec<str> = []
+    open_all(repos, db_path, cache_dir, false, mut damaged)
+}
+
+/// Opens every repository for an install. An index that was damaged is made again, and a damaged database is refused:
+/// its packages would be taken for AUR packages.
+pub fn open_checked(repos: Vec<argghh.pacconf.Repo>, db_path: str, cache_dir: str) -> Repos from {} needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Corrupt } {
+    let damaged: Vec<str> = []
+    let r = open_all(repos, db_path, cache_dir, true, mut damaged)
+    if damaged.len() > 0 {
+        close(move r)
+        fail Corrupt { repo: damaged[0].clone() }
+    }
+    move r
+}
+
+/// Rebuilds any index whose database changed, all at the same time.
+priv fn open_all(repos: Vec<argghh.pacconf.Repo>, db_path: str, cache_dir: str, checked: bool, mut damaged: Vec<str>) -> Repos from {} needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let index_dir = std.path.join(cache_dir, ".index")
+    let key = argghh.net.encode(db_path)
+    let paths: Vec<(str, str)> = [("${db_path}sync/${r.name}.db", std.path.join(index_dir, "$key${argghh.net.encode(r.name)}")) for r in repos]
+    let saved = Vec.new_linear<std.ReadMap>()
+    let stale: Vec<(u64, Stamp)> = []
+    let boot = boot_id()
+    let problems: Vec<str> = []
+    for i in 0..repos.len() {
+        let stamp = Stamp.of(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[i].0)) catch {
+            std.sys.IoError { .. } => {
+                problems.push("database file for '${repos[i].name}' does not exist (use '-Sy' to download)")
+                saved.push_linear(std.ReadMap.empty())
+                continue
+            }
+        })
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[i].1)) catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        if !is_trusted(map.view_of(), paths[i].1, stamp, boot) || (checked && !is_whole(map.view_of())) { stale.push((i, stamp)) }
+        saved.push_linear(move map)
+    }
+    let built: Vec<Option<std.bytes.Bytes>> = [.None for _ in repos]
+    if stale.len() > 0 {
+        std.sys.Fs.make_dir_all(index_dir) catch { std.sys.IoError { .. } => {} }
+        let made = std.tasks.par_map_dynamic(stale, 1, { x => try rebuild(paths[x.0].0, paths[x.0].1, x.1, boot) })
+        for i in 0..stale.len() {
+            let at = stale[i].0
+            match move std.mem.replace(mut made[i], .Ok(std.bytes.Bytes.new())) {
+                .Ok(index) => built[at] = .Some(move index),
+                .Err(e) => {
+                    built[at] = .Some(std.bytes.Bytes.new())
+                    damaged.push(repos[at].name.clone())
+                    problems.push("could not read database '${repos[at].name}': ${e.what}")
+                },
+            }
+        }
+    }
+    let maps = Vec.new_linear<std.ReadMap>()
+    let i: u64 = 0
+    saved.drain_with({ move map =>
+        match move std.mem.take(mut built[i]) {
+            .Some(index) => {
+                unmap(move map)
+                maps.push_linear(std.ReadMap.from_bytes(move index))
+            },
+            .None => maps.push_linear(move map),
+        }
+        i += 1
+    })
+    Repos { problems: move problems, names: [r.name.clone() for r in repos], usages: [r.usage.clone() for r in repos], maps: move maps }
+}
+
+pub fn close(move r: Repos) {
+    let Repos { problems: _, names: _, usages: _, maps } = move r
+    maps.drain_with({ move m => unmap(move m) })
+}
+
+pub fn Repos.data(r: Repos, repo: u64) -> [u8] from { r } { r.maps[repo].view_of() }
+
+pub fn Repos.size(r: Repos, repo: u64) -> u64 {
+    let d = r.data(repo)
+    if d.len() == 0 { 0 } else { count(d) }
+}
+
+pub fn Repos.bytes(r: Repos, p: Ref, f: u64) -> [u8] from { r } { field(r.data(p.repo), p.at, f) }
+
+pub fn Repos.text(r: Repos, p: Ref, f: u64) -> str { std.text.from_utf8_lossy(r.bytes(p, f)) }
+
+pub fn Repos.number(r: Repos, p: Ref, n: u64) -> u64 { number_at(r.data(p.repo), p.at, n) }
+
+pub fn lines_of(text: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let eol = text.find_byte(at, text.len(), '\n')
+        out.push(std.text.from_utf8_lossy(text[at..eol]))
+        at = eol + 1
+    }
+    out
+}
+
+pub fn Repos.list(r: Repos, p: Ref, f: u64) -> Vec<str> { lines_of(r.bytes(p, f)) }
+
+pub fn Repos.named(r: Repos, name: str) -> Option<u64> {
+    for i in 0..r.names.len() { if r.names[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn Repos.usable(r: Repos, repo: u64, purpose: str) -> bool {
+    let u = r.usages[repo].view_of()
+    u.len() == 0 || r.usages[repo].contains("All") || r.usages[repo].contains(purpose)
+}
+
+pub fn Repos.find_in(r: Repos, repo: u64, name: str) -> Option<Ref> {
+    if r.size(repo) == 0 { return .None }
+    match find(r.data(repo), name) {
+        .Some(at) => .Some(Ref { repo, at }),
+        .None => .None,
+    }
+}
+
+pub fn Repos.find(r: Repos, name: str) -> Option<Ref> {
+    for i in 0..r.names.len() { if r.find_in(i, name) is .Some(p) { return .Some(p) } }
+    .None
+}
+
+priv fn has_line(text: [u8], line: [u8]) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let eol = text.find_byte(at, text.len(), '\n')
+        if text[at..eol].eq(line) { return true }
+        at = eol + 1
+    }
+    false
+}
+
+/// Members of a package group, over every repository or only `only`.
+pub fn Repos.group(r: Repos, name: str, only: Option<u64>) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for repo in 0..r.names.len() {
+        if only is .Some(o) && o != repo { continue }
+        if r.size(repo) == 0 { continue }
+        for at in listed(r.data(repo), GROUPED) {
+            let p = Ref { repo, at }
+            if !has_line(r.bytes(p, GROUPS), name) { continue }
+            let seen = out.any({ q => r.bytes(q, NAME).eq(r.bytes(p, NAME)) })
+            if !seen { out.push(p) }
+        }
+    }
+    out
+}
+
+/// Every package that could satisfy `dep`: the one it names, or else all that provide it.
+pub fn Repos.satisfiers(r: Repos, dep: argghh.dep.Dep, only: Option<u64>) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for repo in 0..r.names.len() {
+        if only is .Some(o) && o != repo { continue }
+        if !r.usable(repo, "Install") && !r.usable(repo, "Upgrade") { continue }
+        if r.find_in(repo, dep.name) is .Some(p) {
+            if dep.names(r.text(p, NAME), r.text(p, VERSION)) {
+                out.push(p)
+                return out
+            }
+        }
+    }
+    let name: [u8] = dep.name
+    for repo in 0..r.names.len() {
+        if only is .Some(o) && o != repo { continue }
+        if !r.usable(repo, "Install") && !r.usable(repo, "Upgrade") { continue }
+        if r.size(repo) == 0 { continue }
+        for at in listed(r.data(repo), PROVIDING) {
+            let p = Ref { repo, at }
+            let provides = r.bytes(p, PROVIDES)
+            if provides.len() < name.len() || provides.find(0, provides.len(), name) == provides.len() { continue }
+            if r.bytes(p, NAME).eq(name) { continue }
+            for text in lines_of(provides) {
+                if dep.provided_by(text) {
+                    out.push(p)
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A package installed on this machine.
+pub struct Installed {
+    name: str
+    version: str
+    base: str = ""
+    explicit: bool = true
+    isize: u64 = 0
+    groups: Vec<str> = []
+    depends: Vec<str> = []
+    opt_depends: Vec<str> = []
+    provides: Vec<str> = []
+    conflicts: Vec<str> = []
+    /// False when the package's entry could not be read, so that only its name and version are known.
+    is_read: bool = true
+    /// False when pacman would print an error or a warning about this package's `desc` file.
+    is_sound: bool = false
+}
+
+/// Installed names and versions, read from the directory listing alone.
+pub struct Local {
+    dir: str
+    names: Vec<str>
+    versions: Vec<str>
+    /// Whether pacman would print an error about the names in the listing.
+    is_odd: bool
+}
+
+pub fn open_local(db_path: str) -> Local needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${db_path}local"
+    let found: Vec<(str, str)> = []
+    let folders: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind != .Dir { continue }
+        folders += 1
+        let release = e.name.rfind("-") catch { NotFound { .. } => continue }
+        let version = e.name[..release].rfind("-") catch { NotFound { .. } => continue }
+        found.push((e.name[..version].clone(), e.name[version + 1..].clone()))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let is_odd = folders != found.len()
+    for i in 0..found.len() {
+        if !argghh.dep.is_safe_name(found[i].0) || (i > 0 && found[i].0 == found[i - 1].0) { is_odd = true }
+    }
+    Local { dir, names: [f.0.clone() for f in found], versions: [f.1.clone() for f in found], is_odd }
+}
+
+/// The folder of a package in the database.
+pub fn Local.path(l: Local, i: u64) -> str { "${l.dir}/${l.names[i]}-${l.versions[i]}" }
+
+/// Whether pacman would read this `desc` file of an installed package without a word.
+pub fn is_sound(d: [u8], name: str, version: str) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        let eol = d.find_byte(at, d.len(), '\n')
+        let key = std.text.from_utf8_lossy(d[at..eol])
+        at = eol + 1
+        if key == "" { continue }
+        let count: u64 = 0
+        let first: [u8] = ""
+        while at < d.len() && d[at] != '\n' {
+            let end = d.find_byte(at, d.len(), '\n')
+            let line = d[at..end]
+            at = end + 1
+            if line.len() > 1000 { return false }
+            if count == 0 { first = line }
+            count += 1
+            if key == "%XDATA%" && line.find_byte(0, line.len(), '=') == line.len() { return false }
+            if key == "%VALIDATION%" && !(line.eq("pgp") || line.eq("sha256") || line.eq("md5") || line.eq("none")) { return false }
+        }
+        match key {
+            "%NAME%" => if !first.eq(name) || count != 1 { return false },
+            "%VERSION%" => if !first.eq(version) || count != 1 { return false },
+            "%REASON%" => if !(first.eq("0") || first.eq("1")) || count != 1 { return false },
+            "%BASE%" | "%DESC%" | "%URL%" | "%ARCH%" | "%BUILDDATE%" | "%INSTALLDATE%" | "%PACKAGER%" | "%SIZE%" => if count > 1 { return false },
+            "%GROUPS%" | "%LICENSE%" | "%VALIDATION%" | "%REPLACES%" | "%DEPENDS%" | "%OPTDEPENDS%" | "%MAKEDEPENDS%" | "%CHECKDEPENDS%" | "%CONFLICTS%" | "%PROVIDES%" | "%XDATA%" => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn Local.slot(l: Local, name: str) -> Option<u64> { try l.names.binary_search(name) }
+
+pub fn Local.version(l: Local, name: str) -> Option<str> {
+    let .Some(i) = l.slot(name) else { return .None }
+    .Some(l.versions[i].clone())
+}
+
+pub fn Local.has(l: Local, name: str) -> bool { l.slot(name).is_some() }
+
+pub fn Local.read(l: Local, i: u64) -> Installed needs { std.sys.Fs } {
+    let pkg = Installed { name: l.names[i].clone(), version: l.versions[i].clone() }
+    let text = std.sys.Fs.read("${l.path(i)}/desc") catch { std.sys.IoError { .. } => return Installed { is_read: false, ..pkg } }
+    let entry = blank_entry()
+    let d = text.view_of()
+    parse_desc(d, 0, d.len(), mut entry)
+    let part = entry.fields
+    pkg.is_sound = is_sound(d, pkg.name, pkg.version)
+    pkg.is_read = part[NAME].len > 0
+    pkg.base = std.text.from_utf8_lossy(d[part[BASE].at..part[BASE].at + part[BASE].len])
+    pkg.explicit = entry.reason == 0
+    pkg.isize = entry.numbers[ISIZE]
+    pkg.groups = lines_of(d[part[GROUPS].at..part[GROUPS].at + part[GROUPS].len])
+    pkg.depends = lines_of(d[part[DEPENDS].at..part[DEPENDS].at + part[DEPENDS].len])
+    pkg.opt_depends = lines_of(d[part[OPTDEPENDS].at..part[OPTDEPENDS].at + part[OPTDEPENDS].len])
+    pkg.conflicts = lines_of(d[part[CONFLICTS].at..part[CONFLICTS].at + part[CONFLICTS].len])
+    pkg.provides = lines_of(d[part[PROVIDES].at..part[PROVIDES].at + part[PROVIDES].len])
+    pkg
+}
+
+pub fn Local.get(l: Local, name: str) -> Option<Installed> needs { std.sys.Fs } {
+    let .Some(i) = l.slot(name) else { return .None }
+    .Some(l.read(i))
+}
+
+/// Every installed package with its details, in name order.
+pub fn Local.all(l: Local) -> Vec<Installed> needs { std.sys.Fs, std.tasks.Tasks } {
+    let slots: Vec<u64> = [i for i in 0..l.names.len()]
+    std.tasks.par_map_dynamic(slots, 64, { i => l.read(i) })
+}
+
+/// Installed packages that no sync database has.
+pub fn foreign(l: Local, r: Repos) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in l.names { if !r.find(name).is_some() { out.push(name.clone()) } }
+    out
+}
+
+pub struct Upgrade {
+    pkg: Ref
+    name: str
+    have: str
+    want: str
+}
+
+/// What `pacman -Su` would upgrade by name, and warnings about what it would skip.
+pub fn upgrades(l: Local, r: Repos, downgrade: bool, ignored: str -> bool from {}) -> (Vec<Upgrade>, Vec<str>) {
+    let out: Vec<Upgrade> = []
+    let warnings: Vec<str> = []
+    for i in 0..l.names.len() {
+        for repo in 0..r.names.len() {
+            if !r.usable(repo, "Upgrade") { continue }
+            let .Some(p) = r.find_in(repo, l.names[i]) else { continue }
+            let want = r.text(p, VERSION)
+            let order = argghh.vercmp.compare(want, l.versions[i])
+            if order > 0 || (order < 0 && downgrade) {
+                if ignored(l.names[i]) {
+                    let kind = if order > 0 { "upgrade" } else { "downgrade" }
+                    warnings.push("${l.names[i]}: ignoring package $kind (${l.versions[i]} => $want)")
+                } else {
+                    out.push(Upgrade { pkg: p, name: l.names[i].clone(), have: l.versions[i].clone(), want })
+                }
+            } else if order < 0 {
+                warnings.push("${l.names[i]}: local (${l.versions[i]}) is newer than ${r.names[repo]} ($want)")
+            }
+            break
+        }
+    }
+    (move out, move warnings)
+}
+
+/// Installed packages that `pacman -Su` would swap for others, through `replaces` in a repository.
+/// Like pacman, the first repository that replaces a package or still has it decides, with all its replacements.
+pub fn replacements(l: Local, r: Repos) -> Vec<Upgrade> {
+    let offers: std.OrderedMap<str, Vec<Upgrade>> = std.OrderedMap.new()
+    for repo in 0..r.names.len() {
+        if !r.usable(repo, "Upgrade") { continue }
+        for at in 0..r.size(repo) {
+            let p = Ref { repo, at }
+            if r.bytes(p, REPLACES).len() == 0 { continue }
+            let want = r.text(p, NAME)
+            for text in r.list(p, REPLACES) {
+                let dep = argghh.dep.parse(text)
+                let .Some(have) = l.version(dep.name) else { continue }
+                if dep.name == want || !dep.names(dep.name, have) { continue }
+                let list = offers.get_cloned(dep.name) ?? []
+                list.push(Upgrade { pkg: p, name: dep.name.clone(), have, want: want.clone() })
+                offers.insert(dep.name.clone(), move list)
+            }
+        }
+    }
+    let out: Vec<Upgrade> = []
+    for old in offers.keys() {
+        let list = offers.get_cloned(old) ?? []
+        for repo in 0..r.names.len() {
+            if !r.usable(repo, "Upgrade") { continue }
+            let here = list.any({ x => x.pkg.repo == repo })
+            if here { for x in list { if x.pkg.repo == repo { out.push(x.clone()) } } }
+            if here || r.find_in(repo, old).is_some() { break }
+        }
+    }
+    out
+}

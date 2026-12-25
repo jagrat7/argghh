@@ -1,0 +1,371 @@
+namespace argghh.db
+
+/// On-disk index of one sync database. Rebuilt when the database file changes.
+const MAGIC: u64 = 0x3630_4848_4752_4141
+const HEADER: u64 = 96
+const FIELD_COUNT: u64 = 15
+const NUMBER_COUNT: u64 = 4
+const RECORD: u64 = 152
+
+pub const NAME: u64 = 0
+pub const VERSION: u64 = 1
+pub const BASE: u64 = 2
+pub const DESC: u64 = 3
+pub const URL: u64 = 4
+pub const ARCH: u64 = 5
+pub const GROUPS: u64 = 6
+pub const LICENSE: u64 = 7
+pub const DEPENDS: u64 = 8
+pub const OPTDEPENDS: u64 = 9
+pub const CONFLICTS: u64 = 10
+pub const PROVIDES: u64 = 11
+pub const REPLACES: u64 = 12
+pub const PACKAGER: u64 = 13
+/// The lowercase text a search looks through: name, description, provides and groups by line.
+pub const HAYSTACK: u64 = 14
+
+const KEYS: [(str, u64); 14] = [
+    ("NAME", NAME), ("VERSION", VERSION), ("BASE", BASE), ("DESC", DESC), ("URL", URL), ("ARCH", ARCH),
+    ("GROUPS", GROUPS), ("LICENSE", LICENSE), ("DEPENDS", DEPENDS), ("OPTDEPENDS", OPTDEPENDS),
+    ("CONFLICTS", CONFLICTS), ("PROVIDES", PROVIDES), ("REPLACES", REPLACES), ("PACKAGER", PACKAGER),
+]
+
+pub const CSIZE: u64 = 0
+pub const ISIZE: u64 = 1
+pub const BUILDDATE: u64 = 2
+/// Which checks the package has: 1 for MD5, 2 for SHA-256, 4 for a signature.
+pub const CHECKS: u64 = 3
+
+/// Which packages have groups, and which provide something. Where each list is in the header.
+pub const GROUPED: u64 = 64
+pub const PROVIDING: u64 = 72
+const CHECKSUM: u64 = 80
+/// Where the header says since which start of the machine the file is known to be whole.
+pub const BOOT: u64 = 88
+
+/// Identifies the exact database file an index was built from.
+@derive(Copy, Eq)
+pub struct Stamp {
+    size: u64
+    modified: i64
+    changed: i64
+    inode: u64
+}
+
+pub fn Stamp.of(st: std.sys.Stat) -> Stamp {
+    Stamp { size: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode }
+}
+
+pub struct Malformed { what: str }
+
+@derive(Copy)
+struct Range {
+    at: u64 = 0
+    len: u64 = 0
+}
+
+/// One package description, as ranges into the text it was parsed from.
+pub struct Entry {
+    fields: [Range; 15]
+    numbers: [u64; 4]
+    reason: u64
+}
+
+priv fn blank_entry() -> Entry {
+    Entry { fields: [Range {}; 15], numbers: [0; 4], reason: 0 }
+}
+
+priv fn number(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return n }
+        n = n.wrapping_mul(10).wrapping_add((c - '0').to_u64())
+    }
+    n
+}
+
+priv fn octal(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text {
+        if c >= '0' && c <= '7' { n = n * 8 + (c - '0').to_u64() } else if n != 0 { return n }
+    }
+    n
+}
+
+priv fn field_of(key: [u8]) -> Option<u64> {
+    for i in 0..KEYS.len() {
+        let name: [u8] = KEYS[i].0
+        if name.eq(key) { return .Some(KEYS[i].1) }
+    }
+    .None
+}
+
+/// Parses the `%KEY%` blocks of a `desc` file found at `text[from..to]`.
+pub fn parse_desc(text: [u8], from: u64, to: u64, mut entry: Entry) requires from <= to && to <= text.len() {
+    let at = from
+    while at < to {
+        let eol = text.find_byte(at, to, '\n')
+        if eol - at < 3 || text[at] != '%' || text[eol - 1] != '%' {
+            at = eol + 1
+            continue
+        }
+        let key = text[at + 1..eol - 1]
+        let start = std.num.min(eol + 1, to)
+        let end = start
+        while end < to {
+            let stop = text.find_byte(end, to, '\n')
+            if stop == end { break }
+            end = std.num.min(stop + 1, to)
+        }
+        let trimmed = if end > start && text[end - 1] == '\n' { end - 1 } else { end }
+        let value = text[start..trimmed]
+        if field_of(key) is .Some(slot) {
+            entry.fields[slot] = Range { at: start, len: trimmed - start }
+        } else if key.eq("CSIZE") {
+            entry.numbers[CSIZE] = number(value)
+        } else if key.eq("ISIZE") || key.eq("SIZE") {
+            entry.numbers[ISIZE] = number(value)
+        } else if key.eq("BUILDDATE") {
+            entry.numbers[BUILDDATE] = number(value)
+        } else if key.eq("MD5SUM") {
+            entry.numbers[CHECKS] = entry.numbers[CHECKS] | 1
+        } else if key.eq("SHA256SUM") {
+            entry.numbers[CHECKS] = entry.numbers[CHECKS] | 2
+        } else if key.eq("PGPSIG") {
+            entry.numbers[CHECKS] = entry.numbers[CHECKS] | 4
+        } else if key.eq("REASON") {
+            entry.reason = number(value)
+        }
+        at = std.num.max(end, start) + 1
+    }
+}
+
+priv fn push_lower(mut out: std.bytes.Bytes, text: [u8]) {
+    let from = out.len()
+    out.push_bytes(text)
+    let is_ascii = true
+    let added = out.slice_mut(from, from + text.len())
+    for c in mut added {
+        if c >= 0x80 { is_ascii = false }
+        c = std.text.ascii_lower(c)
+    }
+    if is_ascii { return }
+    out.truncate(from)
+    out.push_str(std.text.lower(std.text.from_utf8_lossy(text)))
+}
+
+/// Provide names without their versions, one per line.
+priv fn push_provide_names(mut out: std.bytes.Bytes, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let eol = text.find_byte(at, text.len(), '\n')
+        let end = at
+        while end < eol && text[end] != '=' && text[end] != '<' && text[end] != '>' { end += 1 }
+        push_lower(mut out, text[at..end])
+        out.push_byte('\n')
+        at = eol + 1
+    }
+}
+
+/// The `path` record of a PAX header, which replaces the name in the next entry.
+priv fn pax_path(tar: [u8], from: u64, to: u64) -> Option<Range> requires from <= to && to <= tar.len() ensures { r => !(r is .Some(x)) || (x.at >= from && x.at + x.len <= to) } {
+    let at = from
+    while at < to {
+        let space = tar.find_byte(at, to, ' ')
+        let length = number(tar[at..space])
+        if space == to || length < 5 || length > to - at { return .None }
+        let end = at + length - 1
+        if end <= space || tar[end] != '\n' { return .None }
+        if tar[space + 1..end].starts_with("path=") { return .Some(Range { at: space + 6, len: end - space - 6 }) }
+        at += length
+    }
+    .None
+}
+
+/// Where one package's `desc` file is in the archive, and the name it gives.
+@derive(Copy)
+struct Member {
+    name: Range
+    desc: Range
+}
+
+priv fn bytes_at(text: [u8], r: Range) -> [u8] from { text } { text[r.at..r.at + r.len] }
+
+priv fn name_in(tar: [u8], from: u64, to: u64) -> Range {
+    let key = tar.find(from, to, "%NAME%\n")
+    if key == to { return Range {} }
+    Range { at: key + 7, len: tar.find_byte(key + 7, to, '\n') - key - 7 }
+}
+
+/// Every package description in the archive, in name order.
+priv fn members(tar: [u8]) -> Vec<Member> fails { Malformed } {
+    let found: Vec<Member> = []
+    let sorted = true
+    let at: u64 = 0
+    let long_name: Option<Range> = .None
+    while at + 512 <= tar.len() && tar[at] != 0 {
+        let size = octal(tar[at + 124..at + 136])
+        let data = at + 512
+        if size > tar.len() - data { fail Malformed { what: "truncated archive" } }
+        let kind = tar[at + 156]
+        let name = match long_name {
+            .Some(r) => r,
+            .None => Range { at, len: tar.find_byte(at, at + 100, 0) - at },
+        }
+        let is_split = !long_name.is_some() && tar[at + 257..at + 262].eq("ustar") && tar[at + 345] != 0
+        let path = bytes_at(tar, name)
+        long_name = .None
+        if kind == 'L' {
+            long_name = .Some(Range { at: data, len: tar.find_byte(data, data + size, 0) - data })
+        } else if kind == 'x' {
+            long_name = pax_path(tar, data, data + size)
+        } else if (kind == '0' || kind == 0) && (path.ends_with("/desc") || (is_split && path.eq("desc"))) {
+            let m = Member { name: name_in(tar, data, data + size), desc: Range { at: data, len: size } }
+            let n = found.len()
+            if n > 0 && std.bytes.cmp(bytes_at(tar, found[n - 1].name), bytes_at(tar, m.name)) != .Less { sorted = false }
+            found.push(m)
+        }
+        at = data + (size + 511) / 512 * 512
+    }
+    if !sorted { found.sort_by { a, b => std.bytes.cmp(bytes_at(tar, a.name), bytes_at(tar, b.name)) } }
+    found
+}
+
+/// Builds the index for the package descriptions in an unpacked `tar`.
+pub fn build(tar: [u8], stamp: Stamp) -> std.bytes.Bytes fails { Malformed } {
+    let found = members(tar)?
+    let heap = HEADER + found.len() * RECORD
+    let out = std.bytes.Bytes.with_capacity(heap + found.len() * 600)
+    let search = std.bytes.Bytes.with_capacity(found.len() * 120)
+    out.resize(heap, 0)
+    let grouped = std.bytes.Bytes.new()
+    let providing = std.bytes.Bytes.new()
+    for i in 0..found.len() {
+        let entry = blank_entry()
+        parse_desc(tar, found[i].desc.at, found[i].desc.at + found[i].desc.len, mut entry)
+        if entry.fields[NAME].len == 0 || entry.fields[VERSION].len == 0 { fail Malformed { what: "package without a name or version" } }
+        if !bytes_at(tar, entry.fields[NAME]).eq(bytes_at(tar, found[i].name)) { fail Malformed { what: "package with two names" } }
+        let record = HEADER + i * RECORD
+        for f in 0..HAYSTACK {
+            out.put_u32_le(record + f * 8, out.len().to_u32())
+            out.put_u32_le(record + f * 8 + 4, entry.fields[f].len.to_u32())
+            out.push_bytes(bytes_at(tar, entry.fields[f]))
+        }
+        for n in 0..NUMBER_COUNT { out.put_u64_le(record + FIELD_COUNT * 8 + n * 8, entry.numbers[n]) }
+        if entry.fields[GROUPS].len > 0 { grouped.push_u32_le(i.to_u32()) }
+        if entry.fields[PROVIDES].len > 0 { providing.push_u32_le(i.to_u32()) }
+        let start = search.len()
+        push_lower(mut search, bytes_at(tar, entry.fields[NAME]))
+        search.push_byte('\n')
+        push_lower(mut search, bytes_at(tar, entry.fields[DESC]))
+        search.push_byte('\n')
+        push_provide_names(mut search, bytes_at(tar, entry.fields[PROVIDES]))
+        push_lower(mut search, bytes_at(tar, entry.fields[GROUPS]))
+        search.push_byte('\n')
+        out.put_u32_le(record + HAYSTACK * 8, start.to_u32())
+        out.put_u32_le(record + HAYSTACK * 8 + 4, (search.len() - start).to_u32())
+    }
+    let haystack = out.len()
+    for i in 0..found.len() {
+        let slot = HEADER + i * RECORD + HAYSTACK * 8
+        out.put_u32_le(slot, (haystack + read_u32(out, slot)).to_u32())
+    }
+    out.push_bytes(search)
+    out.put_u64_le(GROUPED, out.len())
+    out.push_bytes(grouped)
+    out.put_u64_le(PROVIDING, out.len())
+    out.push_bytes(providing)
+    out.put_u64_le(0, MAGIC)
+    out.put_u64_le(8, stamp.size)
+    out.put_u64_le(16, stamp.modified.to_u64())
+    out.put_u64_le(24, stamp.changed.to_u64())
+    out.put_u64_le(32, stamp.inode)
+    out.put_u64_le(40, found.len())
+    out.put_u64_le(48, haystack)
+    out.put_u64_le(56, out.len())
+    out.put_u64_le(CHECKSUM, checksum(out))
+    out
+}
+
+priv fn read_u32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+priv fn read_u64(d: [u8], at: u64) -> u64 { read_u32(d, at) | (read_u32(d, at + 4) << 32) }
+
+priv fn checksum(d: [u8]) -> u64 { std.hash.crc32_from(std.hash.crc32(d[..CHECKSUM]), d[HEADER..]).to_u64() }
+
+/// Whether nothing in a current index was lost or changed, for example by a power cut while it was written.
+pub fn is_whole(d: [u8]) -> bool { d.len() >= HEADER && read_u64(d, CHECKSUM) == checksum(d) }
+
+pub fn boot_of(d: [u8]) -> u64 { read_u64(d, BOOT) }
+
+/// Whether `d` is an index of the database file `stamp` describes.
+pub fn is_current(d: [u8], stamp: Stamp) -> bool {
+    d.len() >= HEADER && read_u64(d, 40) <= (d.len() - HEADER) / RECORD && read_u64(d, 48) <= read_u64(d, GROUPED) && read_u64(d, GROUPED) <= read_u64(d, PROVIDING) && read_u64(d, PROVIDING) <= d.len() && read_u64(d, 0) == MAGIC && read_u64(d, 56) == d.len() && read_u64(d, 8) == stamp.size
+        && read_u64(d, 16) == stamp.modified.to_u64()
+        && read_u64(d, 24) == stamp.changed.to_u64()
+        && read_u64(d, 32) == stamp.inode
+}
+
+pub fn count(d: [u8]) -> u64 { read_u64(d, 40) }
+
+/// One field's text. Empty when the index is damaged there, which `is_whole` finds out for sure.
+pub fn field(d: [u8], i: u64, f: u64) -> [u8] from { d } {
+    let slot = HEADER + i * RECORD + f * 8
+    let at = read_u32(d, slot)
+    let end = at + read_u32(d, slot + 4)
+    if end > d.len() { return d[..0] }
+    d[at..end]
+}
+
+pub fn number_at(d: [u8], i: u64, n: u64) -> u64 { read_u64(d, HEADER + i * RECORD + FIELD_COUNT * 8 + n * 8) }
+
+/// The packages in one of the two lists, `GROUPED` or `PROVIDING`.
+pub fn listed(d: [u8], list: u64) -> Vec<u64> {
+    let from = read_u64(d, list)
+    let to = if list == GROUPED { read_u64(d, PROVIDING) } else { d.len() }
+    let packages = count(d)
+    let out: Vec<u64> = []
+    // A damaged index can name packages it doesn't have.
+    for k in 0..(to - from) / 4 { if read_u32(d, from + k * 4) < packages { out.push(read_u32(d, from + k * 4)) } }
+    out
+}
+
+pub fn find(d: [u8], name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = count(d)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(field(d, mid, NAME), name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+/// Packages whose name, description, provides or groups contain `needle`, which is lowercase.
+pub fn search_literal(d: [u8], needle: [u8]) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let n = count(d)
+    if n == 0 { return hits }
+    let at = read_u64(d, 48)
+    let end = read_u64(d, GROUPED)
+    let i: u64 = 0
+    while at < end {
+        let hit = d.find(at, end, needle)
+        if hit == end { break }
+        while i + 1 < n && read_u32(d, HEADER + (i + 1) * RECORD + HAYSTACK * 8) <= hit { i += 1 }
+        hits.push(i)
+        if i + 1 == n { break }
+        i += 1
+        at = read_u32(d, HEADER + i * RECORD + HAYSTACK * 8)
+    }
+    hits
+}
+
+pub fn unmap(move map: std.ReadMap) {
+    std.ReadMap.close(move map) catch { std.os.Errno { .. } => {} }
+}

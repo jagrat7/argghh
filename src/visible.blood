@@ -1,0 +1,65 @@
+/// Text from outside, made safe to show: nothing in it can hide or repaint what is on the screen.
+namespace argghh.term
+
+/// Marks that change the direction of text or take no room, which can make code look different from what runs.
+priv fn is_trick(c: u32) -> bool {
+    c == 0x061C || c == 0x200B || c == 0x2060 || c == 0xFEFF || (c >= 0x200E && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..4 {
+        let at = ((n >> (12 - i * 4).to_u32()) & 15).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+/// Shows control characters as `^[` and such, and invisible ones as `<U+202E>`. Everything else stays as it is.
+pub fn visible(text: str) -> str {
+    let bytes: [u8] = text
+    if !bytes.any({ b => (b < ' ' && b != '\n' && b != '\t') || b >= 127 }) { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || (c >= ' ' && c < 127) {
+            out.push(std.text.from_scalar(c))
+        } else if c < ' ' {
+            out.push("^${std.text.from_scalar(c + 64)}")
+        } else if c == 127 {
+            out.push("^?")
+        } else if c < 160 || is_trick(c) {
+            out.push("<U+${hex(c)}>")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+/// A diff in Git's colors. They are added here, because text that brings its own could hide lines.
+pub fn Out.painted(o: Out, diff: str) -> str {
+    let out = ""
+    let in_code = false
+    let lines = diff.split("\n")
+    for i in 0..lines.len() {
+        let raw = lines[i].clone()
+        if i > 0 { out.push("\n") }
+        if raw.starts_with("diff --git ") { in_code = false }
+        if raw.starts_with("@@ ") {
+            in_code = true
+            out.push(o.cyan(raw))
+        } else if raw == "" {
+            continue
+        } else if !in_code {
+            out.push(o.bold(raw))
+        } else if raw.starts_with("+") {
+            out.push(o.green(raw))
+        } else if raw.starts_with("-") {
+            out.push(o.red(raw))
+        } else {
+            out.push(raw)
+        }
+    }
+    out
+}

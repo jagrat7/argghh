@@ -1,0 +1,215 @@
+namespace argghh.graph
+
+@derive(Copy, Eq)
+pub enum Source { Aur, Sync, Srcinfo, PkgbuildRepo, Missing }
+
+pub fn Source.is_built(s: Source) -> bool { s == .Aur || s == .Srcinfo || s == .PkgbuildRepo }
+
+pub fn Source.label(s: Source) -> str {
+    match s {
+        .Aur => "AUR",
+        .Sync => "Sync",
+        .Srcinfo => "SRCINFO",
+        .PkgbuildRepo => "PKGBUILD Repo",
+        .Missing => "Missing",
+    }
+}
+
+/// Why a package is wanted, strongest first.
+@derive(Copy, Eq, Ord)
+pub enum Reason { Explicit, Dep, MakeDep, CheckDep }
+
+pub fn Reason.label(r: Reason) -> str {
+    match r {
+        .Explicit => "Explicit",
+        .Dep => "Dependency",
+        .MakeDep => "Make Dependency",
+        .CheckDep => "Check Dependency",
+    }
+}
+
+pub struct Info {
+    source: Source
+    reason: Reason
+    version: str = ""
+    have: str = ""
+    base: str = ""
+    repo: str = ""
+    dir: str = ""
+    maintainer: str = ""
+    modified: i64 = 0
+    is_group: bool = false
+    upgrade: bool = false
+    devel: bool = false
+    swap: bool = false
+}
+
+struct Node {
+    info: Option<Info> = .None
+    wanted_by: Vec<str> = []
+    needs: Vec<str> = []
+}
+
+pub struct Provider {
+    name: str
+    given: str
+    version: str
+}
+
+pub struct Graph {
+    nodes: std.OrderedMap<str, Node> = std.OrderedMap.new()
+    providers: Map<str, Provider> = Map.new()
+    pins: Vec<(str, argghh.dep.Dep)> = []
+}
+
+pub struct Named {
+    name: str
+    info: Info
+}
+
+pub fn Graph.len(g: Graph) -> u64 { g.nodes.len() }
+
+pub fn Graph.has(g: Graph, name: str) -> bool { g.nodes.get_view(name).is_some() }
+
+pub fn Graph.info(g: Graph, name: str) -> Option<Info> {
+    let .Some(n) = g.nodes.get_view(name) else { return .None }
+    n.info.clone()
+}
+
+pub fn Graph.wanted_by(g: Graph, name: str) -> Vec<str> {
+    let .Some(n) = g.nodes.get_view(name) else { return [] }
+    n.wanted_by.clone()
+}
+
+pub fn Graph.names(g: Graph) -> Vec<str> { g.nodes.keys() }
+
+pub fn Graph.add(mut g: Graph, name: str) { if !g.has(name) { g.nodes.insert(name.clone(), Node {}) } }
+
+pub fn Graph.set(mut g: Graph, name: str, info: Info) {
+    g.add(name)
+    let node = g.nodes.get_cloned(name) ?? Node {}
+    node.info = .Some(info.clone())
+    g.nodes.insert(name.clone(), move node)
+}
+
+/// Sets details unless that would weaken the reason or replace an upgrade.
+pub fn Graph.offer(mut g: Graph, name: str, info: Info) {
+    if g.info(name) is .Some(old) { if old.reason < info.reason || old.upgrade { return } }
+    g.set(name, info)
+}
+
+priv fn Graph.reaches(g: Graph, from: str, target: str) -> bool {
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = [from.clone()]
+    while (try stack.pop()).ok() is .Some(name) {
+        for next in g.wanted_by(name) {
+            if next == target { return true }
+            if seen.insert(next.clone()) { stack.push(next.clone()) }
+        }
+    }
+    false
+}
+
+/// Records that `parent` needs `name`. False when that would make a circle.
+pub fn Graph.need(mut g: Graph, name: str, parent: str) -> bool {
+    if name == parent || (g.has(name) && g.reaches(parent, name)) { return false }
+    g.add(parent)
+    g.add(name)
+    let child = g.nodes.get_cloned(name) ?? Node {}
+    if !child.wanted_by.contains(parent) { child.wanted_by.push(parent.clone()) }
+    g.nodes.insert(name.clone(), move child)
+    let above = g.nodes.get_cloned(parent) ?? Node {}
+    if !above.needs.contains(name) { above.needs.push(name.clone()) }
+    g.nodes.insert(parent.clone(), move above)
+    true
+}
+
+pub fn Graph.provide_name(mut g: Graph, given: str, name: str) {
+    let d = argghh.dep.parse(given)
+    g.providers.insert(d.name.clone(), Provider { name: name.clone(), given: given.clone(), version: d.version.clone() })
+}
+
+pub fn Graph.provider(g: Graph, name: str) -> Option<Provider> { g.providers.lookup(name) }
+
+priv fn Graph.is_provider(g: Graph, given: str, name: str) -> bool {
+    let .Some(p) = g.provider(given) else { return false }
+    p.name == name
+}
+
+/// Records which version of a package `parent` needs, unless what is installed is enough.
+pub fn Graph.pin(mut g: Graph, parent: str, dep: argghh.dep.Dep, is_met: bool = false) { if !is_met && dep.op != "" { g.pins.push((parent.clone(), dep.clone())) } }
+
+priv fn placed(layers: Vec<Vec<Named>>) -> u64 {
+    let n: u64 = 0
+    for layer in layers { n += layer.len() }
+    n
+}
+
+/// How many packages have details, which is all that can be installed.
+priv fn Graph.known(g: Graph) -> u64 {
+    let n: u64 = 0
+    for name in g.names() { if g.info(name).is_some() { n += 1 } }
+    n
+}
+
+/// The packages in install order reversed: the first layer is what was asked for, the last has no needs left.
+/// All of them are in it: one that a circle kept waiting would be left out of the install without a word.
+pub fn Graph.layers(g: Graph) -> Vec<Vec<Named>> {
+    let waiting: Map<str, u64> = Map.new()
+    let current: Vec<str> = []
+    for name in g.names() {
+        let n = g.wanted_by(name).len()
+        waiting.insert(name.clone(), n)
+        if n == 0 { current.push(name.clone()) }
+    }
+    let out: Vec<Vec<Named>> = []
+    while current.len() > 0 {
+        let layer: Vec<Named> = []
+        let next: Vec<str> = []
+        for name in current {
+            if g.info(name) is .Some(info) { layer.push(Named { name: name.clone(), info: info.clone() }) }
+            let .Some(node) = g.nodes.get_view(name) else { continue }
+            for child in node.needs {
+                let left = (waiting.lookup(child) ?? 1) - 1
+                waiting.insert(child.clone(), left)
+                if left == 0 { next.push(child.clone()) }
+            }
+        }
+        out.push(move layer)
+        current = move next
+    }
+    assert placed(out) == g.known()
+    out
+}
+
+priv fn drop_link(mut list: Vec<str>, name: str) -> bool {
+    if list.len() == 0 { return false }
+    let last = list.len() == 1
+    list.retain({ x => x != name })
+    last
+}
+
+/// Removes a package, what only it needed, and what can't be installed without it. Answers all removed names.
+/// Packages that are upgrades or were asked for stay, even when only the removed one needed them.
+pub fn Graph.prune(mut g: Graph, name: str) -> Vec<str> {
+    let removed: Vec<str> = [name.clone()]
+    let .Some(node) = g.nodes.get_cloned(name) else { return [] }
+    let was_installed = if node.info is .Some(i) { i.have != "" && !i.swap } else { false }
+    let have = if node.info is .Some(i) { i.have.clone() } else { "" }
+    let _ = g.nodes.remove(name)
+    for child in node.needs {
+        let .Some(c) = g.nodes.get_cloned(child) else { continue }
+        let alone = drop_link(mut c.wanted_by, name)
+        let own_reason = if c.info is .Some(i) { i.upgrade || i.reason == .Explicit } else { false }
+        g.nodes.insert(child.clone(), move c)
+        if alone && !own_reason { removed.append_move(g.prune(child)) }
+    }
+    for parent in node.wanted_by {
+        let .Some(p) = g.nodes.get_cloned(parent) else { continue }
+        let _ = drop_link(mut p.needs, name)
+        g.nodes.insert(parent.clone(), move p)
+        let too_old = g.pins.any({ x => x.0 == parent && if x.1.name == name { !x.1.names(name, have) } else { g.is_provider(x.1.name, name) } })
+        if !was_installed || too_old { removed.append_move(g.prune(parent)) }
+    }
+    removed
+}
