@@ -1,0 +1,253 @@
+/// `-Q` and `-Sl` where the output is known to be pacman's to the byte. Whatever is unusual goes to pacman.
+namespace argghh.query
+
+const FILTERS: str = "e explicit d deps m foreign n native t unrequired"
+
+/// Whether pacman would start without a word. It looks at its settings, the options, of which only `known` may be
+/// used, and at every repository, whose signatures it checks.
+priv fn is_plain(a: argghh.app.App, known: str) -> bool needs { std.sys.Fs } {
+    let color = a.args.last("color") ?? "auto"
+    if a.conf.has_unknown || (color != "auto" && color != "always" && color != "never") { return false }
+    for r in a.conf.repos {
+        let path = "${a.conf.db_path}sync/${r.name}.db"
+        if !(std.sys.Fs.exists(path) ?? false) || (std.sys.Fs.exists("$path.sig") ?? true) { return false }
+    }
+    a.args.options.all({ o => " $known q quiet color -- ".contains(" ${o.name} ") })
+}
+
+/// The repositories, or `.None` when pacman would complain about one of them.
+priv fn sound_repos(a: argghh.app.App) -> Option<argghh.db.Repos> from {} needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if a.conf.repos.len() == 0 { return .None }
+    let r = argghh.db.open(a.conf.repos, a.conf.db_path, a.cache)
+    if r.problems.len() == 0 { return .Some(move r) }
+    argghh.db.close(move r)
+    .None
+}
+
+/// The installed packages, or `.None` when pacman would complain about the database.
+priv fn sound_local(a: argghh.app.App) -> Option<argghh.db.Local> needs { std.sys.Fs } {
+    let l = argghh.db.open_local(a.conf.db_path) catch { std.sys.IoError { .. } => return .None }
+    let version = std.sys.Fs.read_text("${l.dir}/ALPM_DB_VERSION") catch { _ => return .None }
+    if l.is_odd || version.trim() != "9" { .None } else { .Some(move l) }
+}
+
+priv fn without_description(text: str) -> str {
+    let end = text.find(": ") catch { NotFound { .. } => text.len() }
+    text[..end].clone()
+}
+
+/// Which packages another installed one depends on, or can optionally use.
+priv fn required(all: Vec<argghh.db.Installed>, optionally: bool) -> Vec<bool> {
+    let slot: Map<str, u64> = Map.new()
+    let providers: Map<str, Vec<(u64, str)>> = Map.new()
+    for i in 0..all.len() {
+        slot.insert(all[i].name.clone(), i)
+        for given in all[i].provides { providers.push_entry(argghh.dep.parse(given).name.clone(), (i, given.clone())) }
+    }
+    let used = Vec.filled<bool>(all.len(), false)
+    for p in all {
+        for text in if optionally { p.opt_depends } else { p.depends } {
+            let dep = argghh.dep.parse(without_description(text))
+            if slot.lookup(dep.name) is .Some(i) { if dep.names(all[i].name, all[i].version) { used[i] = true } }
+            if providers.get_view(dep.name) is .Some(list) { for x in list.view_of() { if dep.provided_by(x.1) { used[x.0] = true } } }
+        }
+    }
+    used
+}
+
+/// The packages the options and targets ask for.
+priv fn chosen(a: argghh.app.App, l: argghh.db.Local) -> Option<Vec<u64>> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let explicit = a.args.has("e explicit")
+    let deps = a.args.has("d deps")
+    let foreign = a.args.has("m foreign")
+    let native = a.args.has("n native")
+    if (explicit && deps) || (foreign && native) { return .None }
+    let slots: Vec<u64> = []
+    for t in a.args.targets {
+        let name = if t.starts_with("local/") { t[6..].clone() } else { t.clone() }
+        let .Some(i) = l.slot(name) else { return .None }
+        slots.push(i)
+    }
+    if a.args.targets.len() == 0 { slots = [i for i in 0..l.names.len()] }
+    if foreign || native {
+        let .Some(r) = sound_repos(a) else { return .None }
+        slots.retain({ i => r.find(l.names[i]).is_some() == native })
+        argghh.db.close(move r)
+    }
+    let unrequired = a.args.values("t unrequired").len()
+    if !explicit && !deps && unrequired == 0 { return .Some(move slots) }
+    let all = l.all()
+    if !all.all({ p => p.is_sound }) { return .None }
+    if explicit || deps { slots.retain({ i => all[i].explicit == explicit }) }
+    if unrequired > 0 {
+        let used = required(all, false)
+        slots.retain({ i => !used[i] })
+    }
+    if unrequired == 1 {
+        let used = required(all, true)
+        slots.retain({ i => !used[i] })
+    }
+    .Some(move slots)
+}
+
+/// The files of a package as its database entry lists them, or `.None` when the entry is damaged.
+priv fn files_in(text: [u8]) -> Option<Vec<[u8]>> from { text } {
+    let files: Vec<[u8]> = []
+    let sorted = true
+    let section: [u8] = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let eol = text.find_byte(at, text.len(), '\n')
+        let line = text[at..eol]
+        at = eol + 1
+        if line.len() > 1000 { return .None }
+        if line.len() == 0 || section.len() == 0 {
+            section = line
+        } else if section.eq("%FILES%") {
+            if files.len() > 0 && std.bytes.cmp(files[files.len() - 1], line) == .Greater { sorted = false }
+            files.push(line)
+        } else if section.eq("%BACKUP%") && line.find_byte(0, line.len(), '\t') == line.len() {
+            return .None
+        }
+    }
+    if !sorted { files.sort_by { x, y => std.bytes.cmp(x, y) } }
+    .Some(files)
+}
+
+priv fn print_files(mut a: argghh.app.App, l: argghh.db.Local, slots: Vec<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let quiet = a.args.has("q quiet")
+    let color = a.out.color
+    let parts = std.tasks.par_map_dynamic(slots, 16, { i =>
+        let part: Option<std.bytes.Bytes> = .None
+        let text = std.sys.Fs.read("${l.path(i)}/files") catch { std.sys.IoError { .. } => return part }
+        let .Some(files) = files_in(text) else { return part }
+        let head = if quiet { "/" } else if color { "\u{1b}[0;1m${l.names[i]}\u{1b}[0m /" } else { "${l.names[i]} /" }
+        let out = std.bytes.Bytes.with_capacity(text.len() + files.len() * head.len())
+        for f in files {
+            out.push_str(head)
+            out.push_bytes(f)
+            out.push_byte('\n')
+        }
+        .Some(move out)
+    })
+    if !parts.all({ p => p.is_some() }) { return false }
+    for p in parts { if p is .Some(text) { a.out.buffer.push_bytes(text) } }
+    true
+}
+
+priv fn version_text(o: argghh.term.Out, name: str, version: str) -> str {
+    if o.color { "\u{1b}[0;1m$name \u{1b}[1;32m$version\u{1b}[0m" } else { "$name $version" }
+}
+
+/// The full path pacman looks up for `given`, which can also be the name of a program. A folder ends in a slash.
+priv fn located(given: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = given.clone()
+    while path.len() > 1 && path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if !found.is_some() && !path.contains("/") {
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if dir == "" { return .None }
+            found = try std.sys.Fs.lstat(std.path.join(dir, path))
+            if found.is_some() {
+                path = std.path.join(dir, path)
+                break
+            }
+        }
+    }
+    let .Some(st) = found else { return .None }
+    let slash = path.rfind("/") catch { NotFound { .. } => path.len() }
+    let name = if slash == path.len() { path.clone() } else { path[slash + 1..].clone() }
+    if name == "" || name == "." || name == ".." { return .None }
+    let folder = if slash == path.len() { "." } else if slash == 0 { "/" } else { path[..slash].clone() }
+    let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => return .None }
+    .Some("${std.path.join(real, name)}${if st.kind == .Dir { "/" } else { "" }}")
+}
+
+/// `-Qo`: which packages the targets belong to.
+priv fn print_owners(mut a: argghh.app.App, l: argghh.db.Local) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, argghh.net.C } {
+    if a.args.targets.len() == 0 || !argghh.info.speaks_english() { return false }
+    let paths: Vec<str> = []
+    for t in a.args.targets {
+        let .Some(path) = located(t) else { return false }
+        paths.push(path)
+    }
+    let lines: Vec<str> = ["\n${p[1..]}\n" for p in paths]
+    let slots: Vec<u64> = [i for i in 0..l.names.len()]
+    let owned: Vec<Option<Vec<bool>>> = std.tasks.par_map_dynamic(slots, 16, { i =>
+        let none: Option<Vec<bool>> = .None
+        let text = std.sys.Fs.read("${l.path(i)}/files") catch { std.sys.IoError { .. } => return none }
+        // Other sections of the file, such as the backup files, come after an empty line.
+        let from = text.view_of().find(0, text.len(), "%FILES%\n")
+        let to = text.view_of().find(from, text.len(), "\n\n")
+        let end = if to < text.len() { to + 1 } else { to }
+        .Some([text.view_of().find(from, end, line) < end for line in lines])
+    })
+    if !owned.all({ x => x.is_some() }) { return false }
+    let out: Vec<str> = []
+    for k in 0..paths.len() {
+        let found = false
+        for i in 0..owned.len() {
+            if found && !paths[k].ends_with("/") { break }
+            if owned[i] is .Some(has) {
+                if !has[k] { continue }
+                found = true
+                out.push(if a.args.has("q quiet") { l.names[i].clone() } else { "${paths[k]} is owned by ${version_text(a.out, l.names[i], l.versions[i])}" })
+            }
+        }
+        if !found { return false }
+    }
+    for line in out { a.out.line(line) }
+    true
+}
+
+/// Answers `-Q`, or says `.None` before printing anything when pacman has to.
+pub fn local(mut a: argghh.app.App) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, argghh.net.C } {
+    let owns = a.args.has("o owns")
+    let files = a.args.has("l list")
+    if !is_plain(a, if owns { "o owns" } else { "l list $FILTERS" }) || ((owns || files) && a.conf.root != "/") { return .None }
+    let .Some(l) = sound_local(a) else { return .None }
+    if owns { return if print_owners(mut a, l) { .Some(0) } else { .None } }
+    let .Some(slots) = chosen(a, l) else { return .None }
+    if files {
+        if !print_files(mut a, l, slots) { return .None }
+    } else {
+        let quiet = a.args.has("q quiet")
+        for i in slots { a.out.line(if quiet { l.names[i].clone() } else { version_text(a.out, l.names[i], l.versions[i]) }) }
+    }
+    .Some(if slots.len() == 0 { 1 } else { 0 })
+}
+
+/// Answers `-Sl` for the repositories, or says false before printing anything when pacman has to.
+pub fn repos(mut a: argghh.app.App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, argghh.net.C } {
+    if !is_plain(a, "l list") || !argghh.info.speaks_english() { return false }
+    let .Some(l) = sound_local(a) else { return false }
+    let .Some(r) = sound_repos(a) else { return false }
+    defer argghh.db.close(move r)
+    let asked: Vec<u64> = []
+    for t in a.args.targets {
+        let .Some(i) = r.named(t) else { return false }
+        asked.push(i)
+    }
+    if a.args.targets.len() == 0 { asked = [i for i in 0..r.names.len()] }
+    let quiet = a.args.has("q quiet")
+    let color = a.out.color
+    for repo in asked {
+        let head = if quiet { "" } else if color { "\u{1b}[1;35m${r.names[repo]} \u{1b}[0;1m" } else { "${r.names[repo]} " }
+        for at in 0..r.size(repo) {
+            let p = argghh.db.Ref { repo, at }
+            let name = r.text(p, argghh.db.NAME)
+            a.out.text(head)
+            a.out.text(name)
+            if !quiet {
+                let version = r.text(p, argghh.db.VERSION)
+                a.out.text(if color { " \u{1b}[1;32m$version\u{1b}[0m" } else { " $version" })
+                if l.version(name) is .Some(have) {
+                    let note = if have == version { "[installed]" } else { "[installed: $have]" }
+                    a.out.text(if color { " \u{1b}[1;36m$note\u{1b}[0m" } else { " $note" })
+                }
+            }
+            a.out.text("\n")
+        }
+    }
+    true
+}

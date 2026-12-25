@@ -1,0 +1,221 @@
+/// Files and texts argh reads and writes: what was written down is what is understood.
+namespace argghh.formats
+
+priv fn one_of(mut random: std.Tape, words: str) -> str {
+    let all = words.split(" ")
+    all[random.pick(all.len())].clone()
+}
+
+priv fn some_of(mut random: std.Tape, words: str) -> Vec<str> { [one_of(mut random, words) for _i in 0..random.pick(4)] }
+
+test "build info says of every package what its own lines and the shared ones say" (seed: u64, mut random: std.Tape) {
+    // For each part, the shared one first: its lines, and the dependencies that count on x86_64.
+    let text = "pkgbase = base\n\tpkgver = 1.${random.pick(9)}\n\tpkgrel = 2\n"
+    let epoch = random.pick(3)
+    if epoch > 0 || random.bool() { text.push("\tepoch = $epoch\n") }
+    let shared_words = one_of(mut random, "tool library -")
+    if shared_words != "-" { text.push("\tpkgdesc = $shared_words = é\n") }
+    let names: Vec<str> = ["pkg$i" for i in 0..random.pick(3) + 1]
+    let counted: Vec<Vec<str>> = []
+    let described: Vec<str> = []
+    for part in 0..names.len() + 1 {
+        if part > 0 { text.push("${one_of(mut random, "\n| ").replace("|", "")}\npkgname = ${names[part - 1]}\n") }
+        let wanted: Vec<str> = []
+        for d in some_of(mut random, "git glibc>=2 lib=1:2-3 so.6=6-64") {
+            let arch = one_of(mut random, "- x86_64 aarch64")
+            text.push("${one_of(mut random, "\t| ").replace("|", "")}depends${if arch == "-" { "" } else { "_$arch" }} = $d\n")
+            if arch != "aarch64" { wanted.push(d.clone()) }
+        }
+        counted.push(move wanted)
+        let own = if part > 0 && random.bool() { "own $part" } else { "" }
+        if own != "" { text.push("\tpkgdesc = $own\n") }
+        described.push(if own != "" { own } else if shared_words != "-" { "$shared_words = é" } else { "" })
+    }
+    let all = argghh.srcinfo.parse(text)?.as_packages(["x86_64"])
+    let version = text.split("pkgver = ")[1].split("\n")[0].clone()
+    assert [p.name.clone() for p in all] == names
+    for i in 0..all.len() {
+        let expected = counted[i + 1].clone()
+        expected.append_cloned(counted[0])
+        assert all[i].depends == expected && all[i].description == described[i + 1] && all[i].base == "base"
+        assert all[i].version == "${if epoch == 0 { "" } else { "$epoch:" }}$version-2"
+    }
+    for line in ["pkgbase = base", "pkgver = $version", "pkgname = pkg0"] {
+        let without: Option<argghh.srcinfo.Srcinfo> = try argghh.srcinfo.parse(text.replace(line, if line.starts_with("pkgname") && names.len() == 1 { "" } else if line.starts_with("pkgname") { "pkgname = ../up" } else { "" }))
+        assert without.is_none()
+    }
+}
+
+test "settings survive a save and a load, whatever is in them" (seed: u64, mut random: std.Tape) {
+    let c = argghh.config.Config.defaults()
+    for s in argghh.config.SETTINGS {
+        if random.bool() { continue }
+        c.set(s.key, match s.kind {
+            .Flag => if random.bool() { "true" } else { "false" },
+            .Number => "${random.int_span(-5, 9_000_000)}",
+            _ => random.utf8(12),
+        })
+    }
+    let again = argghh.config.Config.defaults()
+    again.read_json(c.to_json())?
+    assert again.values == c.values
+}
+
+test "a pacman.conf means the same in one file and in many" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let lines: Vec<str> = ["[options]"]
+    let ignored: Vec<str> = []
+    let repos: Vec<str> = []
+    for _ in 0..random.pick(5) {
+        match random.pick(4) {
+            0 => lines.push("# IgnorePkg = comment"),
+            1 => lines.push("Color"),
+            _ => {
+                let words = some_of(mut random, "linux gtk* lib[0-9]")
+                ignored.append_cloned(words)
+                lines.push("  IgnorePkg=  ${std.text.join(words, "  ")}")
+            },
+        }
+    }
+    for i in 0..random.pick(4) {
+        repos.push("repo$i")
+        lines.append_move(["", "[repo$i]", "Server = https://host/$$repo"])
+        if random.bool() { lines.push("Usage = Sync Search") }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/more.d")?
+        std.sys.Fs.write_atomic("/etc/one.conf", std.text.join(lines, "\n"))?
+        // The same lines, cut into files that the first one includes by name or by pattern.
+        let main: Vec<str> = []
+        let at: u64 = 0
+        while at < lines.len() {
+            let upto = std.num.min(lines.len(), at + random.pick(4) + 1)
+            let piece: Vec<str> = [lines[i].clone() for i in at..upto]
+            if random.bool() {
+                main.append_cloned(piece)
+            } else if random.bool() {
+                std.sys.Fs.write_atomic("/etc/part$at", std.text.join(piece, "\n"))?
+                main.push("Include = /etc/part$at")
+            } else {
+                for i in 0..piece.len() { std.sys.Fs.write_atomic("/etc/more.d/${at}é$i.conf", piece[i])? }
+                main.push("Include = /etc/m*.d/${at}?[0-9].conf")
+            }
+            at = upto
+        }
+        std.sys.Fs.write_atomic("/etc/many.conf", std.text.join(main, "\n"))?
+        let one = argghh.pacconf.load("/etc/one.conf")?
+        let many = argghh.pacconf.load("/etc/many.conf")?
+        assert one.ignore_pkgs == ignored && [r.name.clone() for r in one.repos] == repos
+        assert many.ignore_pkgs == ignored && [r.name.clone() for r in many.repos] == repos
+        for i in 0..repos.len() { assert many.repos[i].usage == one.repos[i].usage }
+    }
+}
+
+/// Patterns the short and slow way.
+priv fn fits(pattern: Vec<str>, name: Vec<str>) -> bool {
+    if pattern.len() == 0 { return name.len() == 0 }
+    let rest = pattern.slice(1, pattern.len())
+    if pattern[0] == "*" { return fits(rest, name) || (name.len() > 0 && fits(pattern, name.slice(1, name.len()))) }
+    if name.len() == 0 { return false }
+    let ok = match pattern[0].clone() {
+        "?" => true,
+        "[a-c]" => ["a", "b", "c"].any({ x => x == name[0] }),
+        "[!a-c]" => !["a", "b", "c"].any({ x => x == name[0] }),
+        "[é日]" => name[0] == "é" || name[0] == "日",
+        x => x == name[0],
+    }
+    ok && fits(rest, name.slice(1, name.len()))
+}
+
+test "a pattern fits what it says, letter by letter" (seed: u64, mut random: std.Tape) {
+    let pattern: Vec<str> = [one_of(mut random, "* * ? [a-c] [!a-c] [é日] a b é") for _i in 0..random.pick(6)]
+    let name: Vec<str> = [one_of(mut random, "a b d é 日 -") for _i in 0..random.pick(6)]
+    assert argghh.pacconf.glob_matches(std.text.join(pattern, ""), std.text.join(name, "")) == fits(pattern, name)
+}
+
+test "a menu answer picks exactly the numbers it names" (seed: u64, mut random: std.Tape) {
+    let text = ""
+    let named: Vec<u64> = []
+    let left_out: Vec<u64> = []
+    for _ in 0..random.pick(5) {
+        let a = random.pick(12)
+        let b = if random.bool() { a } else { random.pick(12) }
+        let out = random.pick(3) == 0
+        text.push("${if out { "^" } else { "" }}${if a == b && random.bool() { "$a" } else { "$a-$b" }}${[" ", ",", " , "][random.pick(3)]}")
+        for n in std.num.min(a, b)..=std.num.max(a, b) { if out { left_out.push(n) } else { named.push(n) } }
+    }
+    let c = argghh.ranges.parse("$text${if random.bool() { "" } else { " ALL" }}")
+    for n in 0..13 { assert c.includes(n) == named.contains(n) && c.excludes(n) == left_out.contains(n) }
+    assert c.is_positive() == (left_out.len() == 0) && c.selects_numbers() == (named.len() > 0)
+}
+
+test "a date pattern gives its parts one after the other, and days come back" (seed: u64, mut random: std.Tape) {
+    let utc = time.TimeZone.utc()
+    let when = random.int_span(-4_000_000_000, 20_000_000_000)
+    let whole = ""
+    let parts = ""
+    for _ in 0..random.pick(6) {
+        let part = one_of(mut random, "%Y %m %d %H %M %S %F %T %Z %a %b %e %s %% é : %q x")
+        whole.push(part)
+        parts.push(argghh.clock.format(part, when, utc))
+    }
+    assert argghh.clock.format(whole, when, utc) == parts
+    let f = argghh.clock.format("%Y %m %d %H %M %S", when, utc).split(" ")
+    let n: Vec<i64> = [std.num.parse_i64(x)? for x in f]
+    assert argghh.clock.days_from(n[0], n[1], n[2]) * 86_400 + n[3] * 3600 + n[4] * 60 + n[5] == when
+    assert argghh.clock.format("%F", when, utc) == argghh.clock.day(when, utc) && argghh.clock.format("%s%%", when, utc) == "$when%"
+}
+
+test "a dependency means what its sign says" (seed: u64, mut random: std.Tape) {
+    let name = "lib${random.pick(9)}"
+    let want = "${random.pick(4)}.${random.pick(3)}"
+    let have = "${random.pick(4)}.${random.pick(3)}"
+    let order = argghh.vercmp.compare(have, want)
+    for x in [("=", order == 0), ("<", order < 0), (">", order > 0), ("<=", order <= 0), (">=", order >= 0)] {
+        let d = argghh.dep.parse("$name${x.0}$want")
+        assert d.show() == "$name${x.0}$want" && d.names(name, have) == x.1 && d.provided_by("$name=$have") == x.1
+        // Without a version, a provide is good enough only for the AUR, where it stands for the package's own.
+        assert !d.provided_by(name) && d.provided_by_aur(name, have) == x.1 && !d.names("${name}x", have)
+    }
+    let any = argghh.dep.parse(name)
+    assert any.names(name, have) && any.provided_by(name) && any.provided_by("$name=$have")
+}
+
+test "text for an address comes back, and can't end its field" (seed: u64, mut random: std.Tape) {
+    let text = random.utf8(12)
+    let sent = argghh.net.encode(text)
+    let back = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < sent.len() {
+        if sent.byte(at) == '%' {
+            back.push_byte(std.num.parse_u64_radix(sent[at + 1..at + 3], 16)?.to_u8())
+            at += 3
+        } else {
+            back.push_byte(sent.byte(at))
+            at += 1
+        }
+    }
+    assert back.to_str()? == text
+    for c in ["&", "=", "+", " ", "#", "?", "/", "\n"] { assert !sent.contains(c) }
+}
+
+test "only a Git source that can move is followed" (seed: u64, mut random: std.Tape) {
+    let name = one_of(mut random, "- x:: a-b::")
+    let scheme = one_of(mut random, "git+https git+ssh git https git+http svn+https")
+    let rest = one_of(mut random, "- #branch=dev #tag=v1 #commit=abc #branch=a/b?signed ?signed ?signed#branch=dev")
+    let origin = argghh.vcs.parse_source("${if name == "-" { "" } else { name }}$scheme://host/x.git${if rest == "-" { "" } else { rest }}")
+    let is_followed = scheme.starts_with("git") && !rest.contains("tag") && !rest.contains("commit")
+    assert origin.is_some() == is_followed
+    let Some(o) = origin else { return }
+    let branch = if rest.contains("a/b") { "a/b" } else if rest.contains("dev") { "dev" } else { "HEAD" }
+    assert o.url == "host/x.git" && o.branch == branch && o.protocols == [scheme.replace("git+", "")]
+}
+
+test "a PKGBUILD repository has a plain name and a safe address" (seed: u64, mut random: std.Tape) {
+    let name = one_of(mut random, "ok my-repo ../up -x .hidden a/b")
+    let address = one_of(mut random, "https://h/x.git ssh://h/x git+https://h/x /srv/x.git file:///srv me@host:x.git http://h/x git://h/x -upload-pack=x git+--upload-pack=x:y relative/path git+http://h/x ext::sh")
+    let good_name = name == "ok" || name == "my-repo"
+    let good_address = ["https://h", "ssh://", "git+https", "/srv", "file:///", "me@host"].any({ p => address.starts_with(p) })
+    let checked: Option<()> = try argghh.pkgrepo.check([argghh.pkgrepo.Source { name, url: address }])
+    assert checked.is_some() == (good_name && good_address)
+}

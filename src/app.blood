@@ -1,0 +1,255 @@
+namespace argghh.app
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Stop {
+    message: str = ""
+    code: u8 = 1
+}
+
+/// Everything one run carries: settings, parsed arguments, pacman's configuration and the output.
+pub struct App {
+    cfg: argghh.config.Config
+    args: argghh.args.Args
+    conf: argghh.pacconf.Conf
+    out: argghh.term.Out
+    cache: str
+    config_path: str
+    now: i64
+    zone: time.TimeZone
+    columns: u64 = 0
+    sources: Vec<argghh.pkgrepo.Source> = []
+    sudo_user: str = ""
+    notes: Vec<str> = []
+    swaps: Vec<(str, str)> = []
+    script: Option<argghh.script.Engine> = .None
+    /// Whether sudo asks for the password every time.
+    sudo_forgets: bool = false
+}
+
+/// Whether an install shows one plan and asks once, which is the default. `review = "menus"` asks like yay.
+pub fn App.asks_once(a: App) -> bool { a.cfg.text("review") != "menus" }
+
+pub fn quit() -> Stop { Stop {} }
+
+pub fn stop(message: str) -> Stop { Stop { message: message.clone() } }
+
+pub fn App.client(a: App) -> argghh.aur.Client needs { std.sys.Env } {
+    let batch = a.cfg.number("requestsplitn")
+    let proxy = std.sys.Env.var("SOCKS5_PROXY") ?? ""
+    argghh.aur.Client {
+        rpc: a.cfg.text("aurrpcurl"),
+        batch: if batch < 1 { 150 } else { batch.to_u64() },
+        proxy: if proxy == "" { "" } else { "socks5h://$proxy" },
+    }
+}
+
+pub fn App.open_repos(a: App) -> argghh.db.Repos from {} needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let r = argghh.db.open(a.conf.repos, a.conf.db_path, a.cache)
+    for problem in r.problems { std.sys.Stdio.eprintln(" -> $problem") }
+    r
+}
+
+/// The repositories for an install, which must not go on with a damaged one.
+pub fn App.open_repos_checked(a: App) -> argghh.db.Repos from {} needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let r = argghh.db.open_checked(a.conf.repos, a.conf.db_path, a.cache) catch {
+        argghh.db.Corrupt { repo } => fail stop("the database of '$repo' is damaged, so nothing was installed (use '-Syy' to download it again)")
+    }
+    for problem in r.problems { std.sys.Stdio.eprintln(" -> $problem") }
+    move r
+}
+
+pub fn App.open_local(a: App) -> argghh.db.Local needs { std.sys.Fs } fails { Stop } {
+    argghh.db.open_local(a.conf.db_path) catch {
+        std.sys.IoError { .. } => fail stop("the package database at ${a.conf.db_path} could not be read")
+    }
+}
+
+pub fn App.ignores(a: App, name: str, groups: Vec<str>) -> bool {
+    for p in a.conf.ignore_pkgs { if argghh.pacconf.glob_matches(p, name) { return true } }
+    for g in groups { for p in a.conf.ignore_groups { if argghh.pacconf.glob_matches(p, g) { return true } } }
+    false
+}
+
+priv fn raw(argv: Vec<str>, dir: str) -> std.sys.RawCommand {
+    let cmd = std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in argv])
+    if dir != "" { cmd.in_dir(dir) }
+    cmd
+}
+
+/// Runs a command on this terminal and answers its exit status.
+pub fn App.show(mut a: App, argv: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    a.out.flush()
+    // A simulated system has no terminal to hand over.
+    if !std.sys.allows_native_spawn() { return capture(argv, dir).code }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    let status = std.sys.run_raw_inherit(raw(argv, dir), options) catch {
+        std.sys.IoError { .. } => {
+            a.out.error("could not run ${argv[0]}")
+            return 127
+        }
+    }
+    match status {
+        .Code(code) => code,
+        .Signal(number) => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+/// What a finished command printed.
+pub struct Captured {
+    code: u8
+    stdout: str
+    stderr: str
+}
+
+pub fn capture(argv: Vec<str>, dir: str) -> Captured needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    if dir != "" { std.sys.in_dir(mut cmd, dir) }
+    let done = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return Captured { code: 127, stdout: "", stderr: "could not run ${argv[0]}" }
+    }
+    let code: u8 = match done.status {
+        .Code(code) => code,
+        _ => 1,
+    }
+    Captured { code, stdout: done.stdout.clone(), stderr: done.stderr.clone() }
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace("\t", " ").split(" ") { if w != "" { out.push(w.clone()) } }
+    out
+}
+
+pub fn is_root() -> bool { std.os.current_euid() == .Some(0) }
+
+/// Whether another pacman holds the database lock.
+pub fn App.is_locked(a: App) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${a.conf.db_path}db.lck") ?? false }
+
+/// Waits while another pacman holds the database lock.
+pub fn App.wait_for_lock(mut a: App) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let lock = "${a.conf.db_path}db.lck"
+    if !a.is_locked() { return }
+    a.out.warn("$lock is present.")
+    a.out.warn("There may be another Pacman instance running. Waiting...")
+    a.out.flush()
+    while a.is_locked() {
+        std.tasks.sleep(std.time.seconds(3)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// One word for a shell, whatever it contains.
+priv fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+pub fn App.pacman_argv(a: App, args: argghh.args.Args, noconfirm: bool) -> Vec<str> {
+    let argv: Vec<str> = []
+    if args.needs_root(a.cfg.mode) && !is_root() {
+        argv.push(a.cfg.text("sudobin"))
+        argv.append_move(words(a.cfg.text("sudoflags")))
+    }
+    let command = args.for_pacman()
+    argv.push(a.cfg.text("pacmanbin"))
+    argv.append_move(move command)
+    if noconfirm { argv.push("--noconfirm") }
+    argv.push("--config")
+    argv.push(a.cfg.text("pacmanconf"))
+    argv.push("--")
+    argv.append_cloned(args.targets)
+    let program = argv[0].split("/")
+    if program[program.len() - 1] != "su" { return argv }
+    let start = 1 + words(a.cfg.text("sudoflags")).len()
+    let out: Vec<str> = [argv[i].clone() for i in 0..start]
+    let command_line: Vec<str> = [quoted(argv[i]) for i in start..argv.len()]
+    out.append_move(["-c", std.text.join(command_line, " ")])
+    out
+}
+
+/// Runs pacman, as root when the operation needs it.
+pub fn App.pacman(mut a: App, args: argghh.args.Args, noconfirm: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    if args.needs_root(a.cfg.mode) { a.wait_for_lock() }
+    let argv = a.pacman_argv(args, noconfirm)
+    a.show(argv, "")
+}
+
+/// Gets everything that takes time out of the way before a last look at the databases: another pacman that is running,
+/// and sudo asking for the password. `pacman -T` does nothing, and also works when sudo's rules only allow pacman.
+pub fn App.get_ready(mut a: App) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let program = a.cfg.text("sudobin").split("/")
+    if !is_root() && program[program.len() - 1] == "sudo" && !a.sudo_forgets {
+        let ask: Vec<str> = [a.cfg.text("sudobin")]
+        ask.append_move(words(a.cfg.text("sudoflags")))
+        let quiet = ask.clone()
+        quiet.append_move(["-n", a.cfg.text("pacmanbin"), "-T"])
+        ask.append_move([a.cfg.text("pacmanbin"), "-T"])
+        if capture(quiet, "").code != 0 {
+            if a.show(ask, "") != 0 { fail stop("sudo did not let argh run pacman, so nothing was installed") }
+            // Some set sudo up to ask every time. Once too often is enough.
+            a.sudo_forgets = capture(quiet, "").code != 0
+        }
+    }
+    a.wait_for_lock()
+}
+
+/// Hands the whole run over to pacman. Its exit status becomes ours.
+pub fn App.become_pacman(mut a: App) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks } {
+    let args = a.args.clone()
+    if args.needs_root(a.cfg.mode) { return a.pacman(args, a.cfg.noconfirm) }
+    let argv = a.pacman_argv(args, a.cfg.noconfirm)
+    a.out.flush()
+    if std.sys.which(argv[0], .BinaryOnly) is .Some(path) {
+        std.sys.exec_replace(path, argv, std.sys.Env.snapshot()) catch { std.os.Errno { .. } => {} }
+    }
+    a.show(argv, "")
+}
+
+/// When running as root, drops back to the user who called sudo, or to a throwaway systemd user.
+pub fn App.as_user(a: App, argv: Vec<str>, dir: str) -> Vec<str> {
+    if !is_root() { return argv.clone() }
+    if a.sudo_user != "" {
+        let out: Vec<str> = ["runuser", "-u", a.sudo_user.clone(), "--"]
+        out.append_cloned(argv)
+        return out
+    }
+    let out: Vec<str> = [
+        "systemd-run", "--service-type=oneshot", "--pipe", "--wait", "--pty", "--quiet", "-p", "DynamicUser=yes", "-p",
+        "CacheDirectory=argh", "-E", "HOME=/tmp",
+    ]
+    if dir != "" {
+        out.push("--working-directory=$dir")
+    }
+    out.push("--")
+    out.append_cloned(argv)
+    out
+}
+
+pub fn App.vcs_path(a: App) -> str { std.path.join(a.cache, "vcs.json") }
+
+/// Renews the sudo timestamp every four minutes until this program ends or `stop_sudo_loop` is called.
+pub fn App.start_sudo_loop(mut a: App) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    if !a.cfg.on("sudoloop") || is_root() || !a.args.needs_root(a.cfg.mode) { return .None }
+    let sudo = a.cfg.text("sudobin")
+    if a.show([sudo.clone(), "-v"], "") != 0 { return .None }
+    let script = "while kill -0 \"$$1\" 2>/dev/null; do sleep 240; \"$$2\" -n -v; done"
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let child = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", script, "sh", "${std.sys.Process.pid()}", sudo]), options) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(move child)
+}
+
+pub fn stop_sudo_loop(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+/// Gives files made during a `sudo argh` run back to the user, who could not read or replace them otherwise.
+pub fn App.hand_back(a: App, paths: Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    if !is_root() || a.sudo_user == "" { return }
+    for path in paths {
+        if std.sys.Fs.exists(path) ?? false { let _ = capture(["chown", "-hR", "${a.sudo_user}:", "--", path.clone()], "") }
+    }
+}

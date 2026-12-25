@@ -1,0 +1,274 @@
+/// `-Si`: package details in pacman's layout.
+namespace argghh.info
+
+const KEY_WIDTH: u64 = 18
+
+priv fn width_of(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn pacman_title(o: argghh.term.Out, key: str) -> str {
+    let padded = "${argghh.term.pad_right(key, KEY_WIDTH - 2)}:"
+    if o.color { "\u{1b}[0;1m$padded\u{1b}[0m " } else { "$padded " }
+}
+
+priv fn values(mut o: argghh.term.Out, key: str, items: Vec<str>, indent: u64, columns: u64) {
+    let title = if indent == KEY_WIDTH { pacman_title(o, key) } else { o.bold("${argghh.term.pad_right(key, indent - 2)}: ") }
+    o.text(title)
+    if items.len() == 0 || (items.len() == 1 && items[0] == "") {
+        o.line("None")
+        return
+    }
+    let used = indent
+    for i in 0..items.len() {
+        let n = width_of(items[i])
+        if i > 0 {
+            if columns > indent && used + n + 2 >= columns {
+                o.text("\n${std.text.repeat(" ", indent)}")
+                used = indent
+            } else if used != indent {
+                o.text("  ")
+                used += 2
+            }
+        }
+        o.text(items[i])
+        used += n
+    }
+    o.line("")
+}
+
+/// Writes text, wrapped between words when the terminal is narrower than it.
+priv fn wrapped(mut o: argghh.term.Out, text: str, columns: u64) {
+    if columns <= KEY_WIDTH {
+        o.line(text)
+        return
+    }
+    let used = KEY_WIDTH
+    let first = true
+    for word in argghh.app.words(text) {
+        let n = width_of(word)
+        if !first && n + used + 1 > columns {
+            o.text("\n${std.text.repeat(" ", KEY_WIDTH)}")
+            used = KEY_WIDTH
+        } else if !first {
+            o.text(" ")
+            used += 1
+        }
+        o.text(word)
+        used += n
+        first = false
+    }
+    o.line("")
+}
+
+priv fn prose(mut o: argghh.term.Out, key: str, text: str, columns: u64) {
+    let title = pacman_title(o, key)
+    o.text(title)
+    wrapped(mut o, if text == "" { "None" } else { text.clone() }, columns)
+}
+
+priv fn one_per_line(mut o: argghh.term.Out, key: str, items: Vec<str>, columns: u64) {
+    let title = pacman_title(o, key)
+    o.text(title)
+    if items.len() == 0 { o.line("None") }
+    for i in 0..items.len() {
+        if i > 0 { o.text(std.text.repeat(" ", KEY_WIDTH)) }
+        wrapped(mut o, items[i], columns)
+    }
+}
+
+/// Both sizes in one unit, as pacman shows them: the first that keeps the download at 2048 or less.
+priv fn sizes(download: u64, installed: u64) -> (str, str) {
+    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let small = download.to_f64()
+    let large = installed.to_f64()
+    let unit: u64 = 0
+    while small > 2048.0 && unit < 4 {
+        small /= 1024.0
+        large /= 1024.0
+        unit += 1
+    }
+    ("${std.text.fmt_f64_fixed_ties_even(small, 2)} ${units[unit]}", "${std.text.fmt_f64_fixed_ties_even(large, 2)} ${units[unit]}")
+}
+
+/// The locale in use for `category`, such as `LC_TIME`.
+priv fn locale(category: str) -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", category.clone(), "LANG"] { if std.sys.Env.var_non_empty(name) is .Some(value) { return value } }
+    "C"
+}
+
+priv fn is_c(name: str) -> bool { name == "C" || name == "POSIX" || name.starts_with("C.") }
+
+const ALL_CATEGORIES: i32 = 6
+
+/// Whether pacman's messages come out in American English. No when a locale isn't installed, which changes more than that.
+pub fn speaks_english() -> bool needs { std.sys.Env, argghh.net.C } {
+    if argghh.net.C.setlocale(ALL_CATEGORIES, c"") == 0 { return false }
+    let spoken = locale("LC_MESSAGES")
+    let language = std.sys.Env.var("LANGUAGE") ?? ""
+    (is_c(spoken) || spoken.starts_with("en_US")) && (language == "" || language.starts_with("en_US"))
+}
+
+/// Whether pacman would print this in a layout and date format argh knows. Without UTF-8 it wraps lines differently.
+priv fn is_plain_locale(columns: u64) -> bool needs { std.sys.Env, argghh.net.C } {
+    let time = locale("LC_TIME")
+    let letters = std.text.lower(locale("LC_CTYPE"))
+    speaks_english() && (is_c(time) || time.starts_with("en_US")) && (columns == 0 || letters.ends_with("utf-8") || letters.ends_with("utf8"))
+}
+
+priv fn print_repo(mut a: argghh.app.App, r: argghh.db.Repos, p: argghh.db.Ref) needs { std.sys.Env } {
+    let cols = a.columns
+    let checks = r.number(p, argghh.db.CHECKS)
+    let checked: Vec<str> = []
+    if checks & 1 != 0 { checked.push("MD5 Sum") }
+    if checks & 2 != 0 { checked.push("SHA-256 Sum") }
+    if checks & 4 != 0 { checked.push("Signature") }
+    let when = r.number(p, argghh.db.BUILDDATE).to_i64()
+    let built = if is_c(locale("LC_TIME")) { argghh.clock.format("%a %b %e %T %Y", when, a.zone) } else { argghh.clock.full(when, a.zone) }
+    let both = sizes(r.number(p, argghh.db.CSIZE), r.number(p, argghh.db.ISIZE))
+    prose(mut a.out, "Repository", r.names[p.repo], cols)
+    prose(mut a.out, "Name", r.text(p, argghh.db.NAME), cols)
+    prose(mut a.out, "Version", r.text(p, argghh.db.VERSION), cols)
+    prose(mut a.out, "Description", r.text(p, argghh.db.DESC), cols)
+    prose(mut a.out, "Architecture", r.text(p, argghh.db.ARCH), cols)
+    prose(mut a.out, "URL", r.text(p, argghh.db.URL), cols)
+    values(mut a.out, "Licenses", r.list(p, argghh.db.LICENSE), KEY_WIDTH, cols)
+    values(mut a.out, "Groups", r.list(p, argghh.db.GROUPS), KEY_WIDTH, cols)
+    values(mut a.out, "Provides", r.list(p, argghh.db.PROVIDES), KEY_WIDTH, cols)
+    values(mut a.out, "Depends On", r.list(p, argghh.db.DEPENDS), KEY_WIDTH, cols)
+    one_per_line(mut a.out, "Optional Deps", r.list(p, argghh.db.OPTDEPENDS), cols)
+    values(mut a.out, "Conflicts With", r.list(p, argghh.db.CONFLICTS), KEY_WIDTH, cols)
+    values(mut a.out, "Replaces", r.list(p, argghh.db.REPLACES), KEY_WIDTH, cols)
+    prose(mut a.out, "Download Size", both.0, cols)
+    prose(mut a.out, "Installed Size", both.1, cols)
+    prose(mut a.out, "Packager", r.text(p, argghh.db.PACKAGER), cols)
+    prose(mut a.out, "Build Date", built, cols)
+    values(mut a.out, "Validated By", if checked.len() == 0 { ["None"] } else { checked }, KEY_WIDTH, cols)
+    a.out.line("")
+}
+
+const AUR_WIDTH: u64 = 32
+
+pub fn print_common(mut a: argghh.app.App, repo: str, p: argghh.aur.Pkg) {
+    let columns = if a.columns == 0 { 80 } else { a.columns }
+    let rows: Vec<(str, Vec<str>)> = [
+        ("Repository", [repo.clone()]), ("Name", [p.name.clone()]), ("Version", [p.version.clone()]),
+        ("Description", [p.description.clone()]), ("URL", [p.url.clone()]), ("Licenses", p.license.clone()),
+        ("Groups", p.groups.clone()), ("Provides", p.provides.clone()), ("Depends On", p.depends.clone()),
+        ("Optional Deps", p.opt_depends.clone()), ("Make Deps", p.make_depends.clone()),
+        ("Check Deps", p.check_depends.clone()), ("Conflicts With", p.conflicts.clone()),
+        ("Replaces", p.replaces.clone()),
+    ]
+    for row in rows { values(mut a.out, row.0, row.1, AUR_WIDTH, columns) }
+}
+
+priv fn print_aur(mut a: argghh.app.App, p: argghh.aur.Pkg, more: bool) {
+    print_common(mut a, "aur", p)
+    let columns = if a.columns == 0 { 80 } else { a.columns }
+    let url = a.cfg.text("aururl")
+    let flagged = if p.out_of_date != 0 { argghh.clock.full(p.out_of_date, a.zone) } else { "No" }
+    let rows: Vec<(str, Vec<str>)> = [
+        ("AUR URL", ["$url/packages/${p.name}"]), ("First Submitted", [argghh.clock.full(p.first_submitted, a.zone)]),
+        ("Keywords", p.keywords.clone()), ("Last Modified", [argghh.clock.full(p.last_modified, a.zone)]),
+        ("Maintainer", [p.maintainer.clone()]), ("Popularity", [std.text.fmt_f64_fixed_ties_even(p.popularity, 6)]),
+        ("Votes", ["${p.votes}"]), ("Out-of-date", [flagged]),
+    ]
+    if more {
+        rows.push(("ID", ["${p.id}"]))
+        rows.push(("Package Base ID", ["${p.base_id}"]))
+        rows.push(("Package Base", [p.base.clone()]))
+        rows.push(("Snapshot URL", ["$url${p.url_path}"]))
+    }
+    for row in rows { values(mut a.out, row.0, row.1, AUR_WIDTH, columns) }
+    a.out.line("")
+}
+
+priv struct Sorted {
+    repo: Vec<str>
+    aur: Vec<str>
+}
+
+priv fn sort_targets(a: argghh.app.App, r: argghh.db.Repos, targets: Vec<str>) -> Sorted {
+    let s = Sorted { repo: [], aur: [] }
+    for t in targets {
+        let parts = argghh.dep.split_repo(t)
+        if parts.0 == "aur" || a.cfg.mode == .Aur {
+            s.aur.push(t.clone())
+        } else if parts.0 != "" || a.cfg.mode == .Repo {
+            s.repo.push(t.clone())
+        } else if r.satisfiers(argghh.dep.parse(parts.1), .None).len() > 0 {
+            s.repo.push(t.clone())
+        } else {
+            s.aur.push(t.clone())
+        }
+    }
+    s
+}
+
+/// The packages pacman would describe for `targets`, or `.None` when pacman has to answer itself.
+priv fn resolve(r: argghh.db.Repos, targets: Vec<str>) -> Option<Vec<argghh.db.Ref>> {
+    let out: Vec<argghh.db.Ref> = []
+    for t in targets {
+        let parts = argghh.dep.split_repo(t)
+        let before = out.len()
+        for repo in 0..r.names.len() {
+            if parts.0 != "" && r.names[repo] != parts.0 { continue }
+            if r.find_in(repo, parts.1) is .Some(p) { out.push(p) }
+        }
+        if out.len() == before { return .None }
+    }
+    .Some(out)
+}
+
+pub fn run(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    let asked = argghh.search.valid_targets(mut a, a.args.targets.clone())
+    let targets: Vec<str> = []
+    for t in asked {
+        let members = r.group(t, .None)
+        if members.len() == 0 { targets.push(t.clone()) }
+        for m in members { targets.push(r.text(m, argghh.db.NAME)) }
+    }
+    let local_repos = argghh.pkgrepo.load(mut a, a.args.has("y refresh"))?
+    let own = argghh.pkgrepo.take_named(local_repos, mut targets)
+    let sorted = sort_targets(a, r, targets)
+    let none = targets.len() == 0 && own.len() == 0
+    if none && a.cfg.mode != .Repo { sorted.aur = argghh.db.foreign(a.open_local()?, r) }
+    own.append_move(argghh.pkgrepo.take_unnamed(local_repos, mut sorted.aur, none))
+    let names: Vec<str> = [argghh.dep.split_repo(t).1.clone() for t in sorted.aur]
+    let client = a.client()
+    let missing = false
+    let found: Vec<argghh.aur.Pkg> = client.info(names) catch {
+        argghh.aur.Failed { reason } => {
+            a.out.error(reason)
+            []
+        }
+    }
+    for n in names {
+        if !found.any({ p => p.name == n }) {
+            missing = true
+            a.out.error("No AUR package found for $n")
+        }
+    }
+    if sorted.repo.len() > 0 || (none && a.cfg.mode != .Aur) {
+        let direct: Option<Vec<argghh.db.Ref>> = if sorted.repo.len() > 0 && !a.args.twice("i info") && !a.args.has("y refresh") && is_plain_locale(a.columns) {
+            resolve(r, sorted.repo)
+        } else {
+            .None
+        }
+        if direct is .Some(packages) {
+            for p in packages { print_repo(mut a, r, p) }
+        } else {
+            let args = a.args.clone()
+            args.targets = sorted.repo.clone()
+            let code = a.pacman(args, a.cfg.noconfirm)
+            if code != 0 { fail argghh.app.Stop { code } }
+        }
+    }
+    for p in found { print_aur(mut a, p, a.args.twice("i info")) }
+    for o in own { argghh.pkgrepo.print(mut a, o, a.args.twice("i info")) }
+    if missing { 1 } else { 0 }
+}

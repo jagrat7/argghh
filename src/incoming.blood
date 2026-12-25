@@ -1,0 +1,209 @@
+/// Build files on their way from the AUR, asked for over the connection that is already open.
+///
+/// This speaks Git's protocol itself, because `git clone` opens a connection of its own for each package and waits for
+/// three answers on it. What arrives is kept in memory until `argghh.fetch.repository` hands it to Git, so files that
+/// turn out not to be needed leave nothing behind. When anything goes wrong here, Git downloads them itself.
+namespace argghh.incoming
+
+pub struct Ref {
+    id: str
+    name: str
+}
+
+enum Stage {
+    Refs { ticket: argghh.net.Ticket }
+    Known
+    Pack { ticket: argghh.net.Ticket }
+    Ready { bundle: std.bytes.Bytes }
+    Failed
+}
+
+struct Download {
+    stage: Stage
+    refs: Vec<Ref> = []
+    wanted: bool = false
+    have: str = ""
+}
+
+pub struct Incoming {
+    site: str
+    downloads: Map<str, Download> = Map.new()
+}
+
+/// One `pkt-line`: its length in four hexadecimal digits, then the text.
+priv fn packet(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(text.len() + 4, 4, .Lower)
+    out.push_str(text)
+    std.text.from_utf8_lossy(out)
+}
+
+const NEXT: str = "0001"
+const END: str = "0000"
+
+priv fn ask_refs() -> str { "${packet("command=ls-refs\n")}${packet("object-format=sha1")}$NEXT$END" }
+
+priv fn ask_pack(refs: Vec<Ref>, have: str) -> str {
+    let out = "${packet("command=fetch")}${packet("object-format=sha1")}$NEXT${packet("no-progress")}${packet("ofs-delta")}"
+    let asked: Set<str> = Set.new()
+    for r in refs { if asked.insert(r.id.clone()) { out.push(packet("want ${r.id}\n")) } }
+    if have != "" { out.push(packet("have $have\n")) }
+    out.push("${packet("done\n")}$END")
+    out
+}
+
+/// The packets of a reply. Nothing when it is cut off or isn't made of packets.
+priv fn packets(body: std.bytes.Bytes) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let all = body.view_of()
+    let at: u64 = 0
+    let ended = false
+    while at < all.len() {
+        if at + 4 > all.len() { return .None }
+        let size: u64 = 0
+        for i in at..at + 4 {
+            let c = all[i]
+            let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+            size = size * 16 + digit.to_u64()
+        }
+        ended = size == 0
+        if size >= 4 {
+            if at + size > all.len() { return .None }
+            out.push((at + 4, at + size))
+        }
+        at += std.num.max(size, 4)
+    }
+    if ended { .Some(move out) } else { .None }
+}
+
+pub fn is_id(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    text.len() == 40
+}
+
+pub fn parse_refs(body: std.bytes.Bytes) -> Option<Vec<Ref>> {
+    let out: Vec<Ref> = []
+    for p in packets(body)? {
+        let f = std.text.from_utf8_lossy(body.view_of()[p.0..p.1]).trim().split(" ")
+        if f.len() != 2 || !is_id(f[0]) || !(f[1] == "HEAD" || f[1].starts_with("refs/")) || f[1].contains("\n") { return .None }
+        if !out.any({ r => r.name == f[1] }) { out.push(Ref { id: f[0].clone(), name: f[1].clone() }) }
+    }
+    if out.any({ r => r.name == "HEAD" }) { .Some(move out) } else { .None }
+}
+
+/// A Git bundle, which is a file Git can clone and pull from, made of a reply to `ask_pack`.
+pub fn parse_pack(body: std.bytes.Bytes, refs: Vec<Ref>, have: str) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("# v2 git bundle\n")
+    if have != "" { out.push_str("-$have\n") }
+    for r in refs { out.push_str("${r.id} ${r.name}\n") }
+    out.push_str("\n")
+    let start = out.len()
+    let all = body.view_of()
+    let in_pack = false
+    for p in packets(body)? {
+        if !in_pack {
+            if all[p.0..p.1] != b"packfile\n" { return .None }
+            in_pack = true
+            continue
+        }
+        if p.0 == p.1 { return .None }
+        match all[p.0] {
+            1 => out.push_bytes(all[p.0 + 1..p.1]),
+            2 => {},
+            _ => return .None,
+        }
+    }
+    if out.len() < start + 32 || out.view_of()[start..start + 4] != b"PACK" { return .None }
+    .Some(move out)
+}
+
+/// Only for a plain user: as root, Git runs as somebody who can't read this program's memory.
+pub fn for_app(a: argghh.app.App) -> Incoming {
+    let site = a.cfg.text("aururl")
+    Incoming { site: if site.starts_with("http") && !argghh.app.is_root() { site } else { "" } }
+}
+
+priv fn Incoming.post(f: Incoming, mut session: argghh.net.Session, base: str, form: str) -> argghh.net.Ticket needs { argghh.net.C, argghh.net.Curl } {
+    session.start(argghh.net.Request { url: "${f.site}/${argghh.net.encode(base)}.git/git-upload-pack", form: form.clone(), git: true })
+}
+
+/// Asks where a package base is at. Cheap, so it is worth doing for a name that is only likely to be one.
+pub fn Incoming.look(mut f: Incoming, mut session: argghh.net.Session, base: str) needs { argghh.net.C, argghh.net.Curl } {
+    if f.site == "" || session.library == 0 || f.downloads.contains(base) || !argghh.dep.is_safe_name(base) { return }
+    let ticket = f.post(mut session, base, ask_refs())
+    f.downloads.insert(base.clone(), Download { stage: .Refs(ticket) })
+}
+
+/// Whether these build files are being downloaded.
+pub fn Incoming.has(f: Incoming, base: str) -> bool {
+    let .Some(d) = f.downloads.get_view(base) else { return false }
+    d.wanted
+}
+
+/// Downloads a package base. `have` is the commit that is already here.
+pub fn Incoming.want(mut f: Incoming, mut session: argghh.net.Session, base: str, have: str) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs } {
+    f.look(mut session, base)
+    let .Some(d) = f.downloads.lookup(base) else { return }
+    if d.wanted { return }
+    d.wanted = true
+    d.have = have.clone()
+    f.downloads.insert(base.clone(), move d)
+    f.advance(mut session)
+}
+
+/// Takes every download as far as the answers that have arrived allow.
+pub fn Incoming.advance(mut f: Incoming, mut session: argghh.net.Session) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs } {
+    for base in f.downloads.keys() {
+        let .Some(d) = f.downloads.get_view(base) else { continue }
+        let arrived = match d.stage {
+            .Refs(ticket) => session.is_done(ticket),
+            .Known => d.wanted,
+            .Pack(ticket) => session.is_done(ticket),
+            _ => false,
+        }
+        if !arrived { continue }
+        let .Some(next) = f.downloads.lookup(base) else { continue }
+        if next.stage is .Refs(ticket) {
+            let reply = session.take(ticket)
+            let refs: Option<Vec<Ref>> = if argghh.net.failed(reply) { .None } else { parse_refs(reply.body) }
+            next.stage = if refs.is_some() { .Known } else { .Failed }
+            next.refs = refs ?? []
+        } else if next.stage is .Pack(ticket) {
+            let reply = session.take(ticket)
+            let bundle: Option<std.bytes.Bytes> = if argghh.net.failed(reply) { .None } else { parse_pack(reply.body, next.refs, next.have) }
+            next.stage = match move bundle {
+                .Some(b) => .Ready(move b),
+                .None => .Failed,
+            }
+        }
+        // Nothing is new here although the package is, so let Git sort it out.
+        if next.stage is .Known && next.wanted {
+            let same = next.refs.any({ r => r.id == next.have })
+            next.stage = if same { .Failed } else { .Pack(f.post(mut session, base, ask_pack(next.refs, next.have))) }
+        }
+        f.downloads.insert(base.clone(), move next)
+    }
+}
+
+/// Waits for the downloads of these package bases, and answers what arrived in the same order.
+pub fn Incoming.finish(mut f: Incoming, mut session: argghh.net.Session, bases: Vec<str>) -> Vec<Option<std.bytes.Bytes>> needs { argghh.net.C, argghh.net.Curl, std.sys.Fs } {
+    f.advance(mut session)
+    while bases.any({ b => f.is_going(b) }) {
+        session.step()
+        f.advance(mut session)
+    }
+    let out: Vec<Option<std.bytes.Bytes>> = []
+    for b in bases {
+        let bundle: Option<std.bytes.Bytes> = .None
+        if f.downloads.remove(b) is .Some(d) { if d.stage is .Ready(ready) { bundle = .Some(ready.clone()) } }
+        out.push(move bundle)
+    }
+    out
+}
+
+priv fn Incoming.is_going(f: Incoming, base: str) -> bool {
+    let .Some(d) = f.downloads.get_view(base) else { return false }
+    d.wanted && (d.stage is .Refs(_) || d.stage is .Pack(_))
+}

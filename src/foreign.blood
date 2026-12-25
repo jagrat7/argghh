@@ -1,0 +1,71 @@
+/// Installed packages that no repository has, and what the AUR says about them.
+namespace argghh.foreign
+
+pub struct Warnings {
+    orphans: Vec<str> = []
+    out_of_date: Vec<str> = []
+    missing: Vec<str> = []
+    newer: Vec<str> = []
+}
+
+pub fn is_devel(name: str) -> bool {
+    for suffix in ["-git", "-svn", "-hg", "-bzr", "-nightly", "-insiders-bin"] { if name.ends_with(suffix) { return true } }
+    name.contains("-always-")
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where two versions stop being the same, at the start of the part that changed.
+priv fn split_at(old: str, new: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..old.len() {
+        let c = old.byte(i)
+        let special = !is_letter(c) && !is_digit(c)
+        if i >= new.len() || c != new.byte(i) {
+            if special { at = i }
+            break
+        }
+        let last = (i + 1 == old.len() || i + 1 == new.len()) && (old.len() != new.len() || c == new.byte(i))
+        let bytes: [u8] = old
+        let before_word = !is_letter(c) && ["rc", "pre", "alpha", "beta"].any({ w => i + 1 + w.len() <= old.len() && bytes[i + 1..i + 1 + w.len()].eq(w) })
+        if special || last || before_word { at = i + 1 }
+    }
+    while at > 0 && !(old.is_char_boundary(at) && new.is_char_boundary(at)) { at -= 1 }
+    at
+}
+
+/// Both versions with the changed part in red and green.
+pub fn difference(o: argghh.term.Out, old: str, new: str) -> (str, str) {
+    if old == new { return ("$old${o.red("")}", "$new${o.green("")}") }
+    let at = split_at(old, new)
+    ("${old[..at]}${o.red(old[at..].clone())}", "${new[..at]}${o.green(new[at..].clone())}")
+}
+
+/// Compares one AUR package with the installed one.
+pub fn Warnings.add(mut w: Warnings, a: argghh.app.App, have: argghh.db.Installed, pkg: argghh.aur.Pkg) {
+    if a.ignores(have.name, have.groups) { return }
+    if pkg.maintainer == "" { w.orphans.push(pkg.name.clone()) }
+    if pkg.out_of_date != 0 { w.out_of_date.push(pkg.name.clone()) }
+    if !is_devel(have.name) && !is_devel(have.base) && argghh.vercmp.compare(have.version, pkg.version) > 0 {
+        let shown = difference(a.out, have.version, pkg.version)
+        w.newer.push("${a.out.cyan(pkg.name)}: local (${shown.0}) is newer than AUR (${shown.1})")
+    }
+}
+
+pub fn Warnings.print(w: Warnings, mut o: argghh.term.Out) {
+    let debug: Vec<str> = []
+    let plain: Vec<str> = []
+    for n in w.missing { if n.ends_with("-debug") { debug.push(n.clone()) } else { plain.push(n.clone()) } }
+    let rows: [(str, Vec<str>); 4] = [
+        ("Packages not in AUR:", plain), ("Missing AUR Debug Packages:", debug),
+        ("Orphan (unmaintained) AUR Packages:", w.orphans.clone()), ("Flagged Out Of Date AUR Packages:", w.out_of_date.clone()),
+    ]
+    for r in rows {
+        if r.1.len() == 0 { continue }
+        let names = o.cyan(std.text.join(r.1, "  "))
+        o.warn("${r.0} $names")
+    }
+    for line in w.newer { o.warn(line) }
+}

@@ -1,0 +1,70 @@
+/// Build files as they come from the AUR's Git server.
+namespace argghh.incoming
+
+const ID: str = "2bd1c4211dc3d130721ebdd939e1f69ca921a045"
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// A pack in packets of any size, with progress messages in between.
+priv fn draw_reply(mut random: std.Tape, data: str) -> str {
+    let reply = packet("packfile\n")
+    let at: u64 = 0
+    while at < data.len() {
+        if random.pick(4) == 0 { reply.push(packet("\u{2}Counting objects\n")) }
+        let upto = std.num.min(data.len(), at + random.pick(30) + 1)
+        reply.push(packet("\u{1}${data[at..upto]}"))
+        at = upto
+    }
+    "$reply$END"
+}
+
+test "a pack comes out whole however it was cut up, and a part of a reply is refused" (seed: u64, mut random: std.Tape) {
+    let data = "PACK${std.text.repeat("x", 28 + random.pick(80))}"
+    let refs: Vec<Ref> = [Ref { id: ID, name: "HEAD" }]
+    let have = if random.bool() { ID } else { "" }
+    let reply = draw_reply(mut random, data)
+    let .Some(bundle) = parse_pack(bytes_of(reply), refs, have) else { std.r#test.fail_msg("no bundle"); return }
+    assert bundle.to_str()? == "# v2 git bundle\n${if have == "" { "" } else { "-$have\n" }}$ID HEAD\n\n$data"
+    assert parse_pack(bytes_of(reply[..random.pick(reply.len())].clone()), refs, have).is_none()
+    let failed = "${reply[..reply.len() - END.len()]}${packet("\u{3}no\n")}$END"
+    assert parse_pack(bytes_of(failed), refs, have).is_none()
+}
+
+test "the refs in a reply are read once each, and only if they are refs" (seed: u64, mut random: std.Tape) {
+    let names: Vec<str> = ["HEAD"]
+    for i in 0..random.pick(4) { names.push("refs/heads/b$i") }
+    let lines: Vec<str> = [packet("$ID $n\n") for n in names]
+    if random.bool() { lines.push(lines[random.pick(lines.len())].clone()) }
+    let whole = "${std.text.join(lines, "")}$END"
+    assert [r.name.clone() for r in parse_refs(bytes_of(whole)) ?? []] == names
+    let bad = ["short HEAD", "$ID --upload-pack=x", "$ID", "$ID HEAD\n-x", "ERR no"][random.pick(5)].clone()
+    lines.insert(random.pick(lines.len() + 1), packet("$bad\n"))?
+    for text in ["${std.text.join(lines, "")}$END", whole[..random.pick(whole.len())].clone(), END] { assert parse_refs(bytes_of(text)).is_none() }
+}
+
+test "any reply is read without a crash" (seed: u64, mut random: std.Tape) {
+    let letters = "00149afPACK\n \u{1}\u{2}"
+    let body = std.bytes.Bytes.new()
+    for _ in 0..random.pick(60) { body.push_byte(letters.byte(random.pick(letters.len()))) }
+    let refs = parse_refs(body) ?? []
+    assert refs.len() == 0 || refs.any({ r => r.name == "HEAD" })
+    assert parse_pack(body, [], "").is_none()
+}
+
+test "bytes that are kept in memory are a file for other programs" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let data = random.bytes(3000)
+    provide { std.Unsafe, std.sys.Host } {
+        provide { argghh.net.C } {
+            let given = std.bytes.Bytes.new()
+            given.push_bytes(data)
+            let .Some(k) = argghh.net.keep(given) else { fail argghh.app.stop("not kept") }
+            assert std.sys.Fs.read(k.path())? == data
+            k.drop()
+        }
+    }
+}

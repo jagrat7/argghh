@@ -1,0 +1,201 @@
+/// Where `init.lua` can step into a search, an upgrade or an install.
+namespace argghh.hooks
+
+priv fn text(t: str) -> lua.Value { lua.Value.from_str(t) }
+
+priv fn number(n: i64) -> lua.Value { lua.Value.from_i64(n) }
+
+priv fn reason(r: argghh.graph.Reason) -> str {
+    match r {
+        .Explicit => "explicit",
+        .Dep => "dependency",
+        .MakeDep => "make_dependency",
+        .CheckDep => "check_dependency",
+    }
+}
+
+/// Every value of `key`, from the base and then from each package, without repeats.
+priv fn merged(s: argghh.srcinfo.Srcinfo, key: str) -> lua.Value {
+    let out: Vec<str> = []
+    for i in s.list(key) { if !out.contains(i.value) { out.push(i.value.clone()) } }
+    for p in s.packages { for i in p.list(key) { if !out.contains(i.value) { out.push(i.value.clone()) } } }
+    argghh.script.texts(out)
+}
+
+priv fn first(s: argghh.srcinfo.Srcinfo, key: str) -> str {
+    if s.first(key) != "" { return s.first(key) }
+    for p in s.packages { for i in p.list(key) { return i.value.clone() } }
+    ""
+}
+
+priv fn build_event(mut a: argghh.app.App, event: str, builds: Vec<argghh.menu.Build>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    if !argghh.script.handles(mut a, event) { return }
+    let sorted = builds.clone()
+    sorted.sort_by { x, y => x.base.cmp(y.base) }
+    for b in sorted {
+        let path = std.path.join(b.dir, "PKGBUILD")
+        let pkgbuild = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail argghh.app.stop("$event ${b.base}: $path could not be read") }
+        let s = argghh.srcinfo.read(b.dir)?
+        let wanted: Vec<argghh.graph.Named> = []
+        for layer in layers { for n in layer { if n.info.source.is_built() && n.info.base == b.base { wanted.push(n.clone()) } } }
+        wanted.sort_by { x, y => x.name.cmp(y.name) }
+        let modified: i64 = 0
+        let installed = false
+        let packages: Vec<lua.Value> = []
+        for n in wanted {
+            modified = std.num.max(modified, n.info.modified)
+            if n.info.have != "" || foreign.contains(n.name) { installed = true }
+            packages.push(argghh.script.table([
+                ("name", text(n.name)), ("version", text(n.info.version)), ("local_version", text(n.info.have)),
+                ("reason", text(reason(n.info.reason))), ("upgrade", .Bool(n.info.upgrade)), ("devel", .Bool(n.info.devel)),
+            ]))
+        }
+        for p in s.packages { if foreign.contains(p.name) { installed = true } }
+        let details: Vec<(str, lua.Value)> = [
+            ("pkgbase", text(s.base)), ("pkgver", text(s.first("pkgver"))), ("pkgrel", text(s.first("pkgrel"))),
+            ("epoch", text(s.first("epoch"))), ("version", text(s.version())), ("pkgdesc", text(first(s, "pkgdesc"))),
+            ("url", text(first(s, "url"))),
+        ]
+        for key in ["arch", "license", "depends", "makedepends", "checkdepends", "optdepends", "provides", "conflicts", "replaces"] {
+            details.push((key.clone(), merged(s, key)))
+        }
+        let _ = argghh.script.run(mut a, event, b.base, [
+            ("base", text(b.base)), ("dir", text(b.dir)), ("pkgbuild_path", text(path)),
+            ("srcinfo_path", text(std.path.join(b.dir, ".SRCINFO"))), ("pkgbuild", .Str(pkgbuild)), ("version", text(s.version())),
+            ("last_modified", number(modified)), ("installed", .Bool(installed)), ("packages", argghh.script.list(packages)),
+            ("srcinfo", argghh.script.table(details)),
+        ])?
+    }
+}
+
+pub fn before_install(mut a: argghh.app.App, builds: Vec<argghh.menu.Build>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    build_event(mut a, "AURPreInstall", builds, foreign, layers)?
+}
+
+pub fn after_download(mut a: argghh.app.App, builds: Vec<argghh.menu.Build>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    build_event(mut a, "AURPostDownload", builds, foreign, layers)?
+}
+
+pub fn after_install(mut a: argghh.app.App, layers: Vec<Vec<argghh.graph.Named>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    if !argghh.script.handles(mut a, "PostInstall") { return }
+    let all: Vec<argghh.graph.Named> = []
+    for layer in layers { all.append_cloned(layer) }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let packages: Vec<lua.Value> = []
+    for n in all {
+        let source = match n.info.source {
+            .Aur => "aur",
+            .Sync => "sync",
+            .Srcinfo => "srcinfo",
+            .PkgbuildRepo => "pkgbuild_repo",
+            .Missing => "missing",
+        }
+        packages.push(argghh.script.table([
+            ("name", text(n.name)), ("version", text(n.info.version)), ("local_version", text(n.info.have)), ("source", text(source)),
+            ("reason", text(reason(n.info.reason))),
+        ]))
+    }
+    let _ = argghh.script.run(mut a, "PostInstall", "", [("packages", argghh.script.list(packages))])?
+}
+
+priv fn upgrade_rows(rows: Vec<argghh.review.Row>, numbered: bool) -> lua.Value {
+    let out: Vec<lua.Value> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(argghh.script.table([
+            ("id", number(if numbered { (rows.len() - i).to_i64() } else { 0 })), ("name", text(r.name)), ("base", text(r.info.base)),
+            ("repository", text(r.repo)), ("local_version", text(r.info.have)), ("remote_version", text(r.info.version)),
+            ("reason", text(if r.info.reason == .Explicit { "explicit" } else { "dependency" })), ("last_modified", number(r.info.modified)),
+            ("maintainer", text(r.info.maintainer)),
+        ]))
+    }
+    argghh.script.list(out)
+}
+
+/// Names to leave out of an upgrade, and whether to skip the question.
+pub fn select_upgrades(mut a: argghh.app.App, rows: Vec<argghh.review.Row>) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    let names: Vec<str> = []
+    if !argghh.script.handles(mut a, "UpgradeSelect") { return (names, false) }
+    let main: Vec<argghh.review.Row> = []
+    let pulled: Vec<argghh.review.Row> = []
+    for r in rows { if r.is_pulled_in() { pulled.push(r.clone()) } else { main.push(r.clone()) } }
+    let answers = argghh.script.run(mut a, "UpgradeSelect", "", [("upgrades", upgrade_rows(main, true)), ("pulled_dependencies", upgrade_rows(pulled, false))])?
+    let skip = false
+    for v in answers {
+        if !(v is .Table(_)) { fail argghh.app.stop("UpgradeSelect: callback must return nil or table, got ${v.type_name()}") }
+        if v.get_view("exclude") is .Some(x) {
+            let .Table(entries) = x else { fail argghh.app.stop("UpgradeSelect: exclude must be a table") }
+            for e in entries {
+                let name = e.value.to_str() ?? ""
+                if !main.any({ r => r.name == name }) { fail argghh.app.stop("UpgradeSelect: unknown upgrade exclusion \"$name\"") }
+                if !names.contains(name) { names.push(name) }
+            }
+        }
+        if v.get_view("skip_menu") is .Some(x) {
+            let .Bool(b) = x else { fail argghh.app.stop("UpgradeSelect: skip_menu must be a boolean") }
+            skip = skip || b
+        }
+    }
+    (names, skip)
+}
+
+/// Lets `SearchFilter` hooks drop or reorder results. Problems are reported and the results kept.
+pub fn filter_search(mut a: argghh.app.App, r: argghh.db.Repos, move hits: Vec<argghh.search.Hit>) -> Vec<argghh.search.Hit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if !argghh.script.handles(mut a, "SearchFilter") { return hits }
+    let rows: Vec<lua.Value> = []
+    for h in hits {
+        let description = match h.origin {
+            .Repo(p) => r.text(p, argghh.db.DESC),
+            .Aur(p) => p.description.clone(),
+        }
+        rows.push(argghh.script.table([
+            ("source", text(h.source)), ("name", text(h.name)), ("description", text(description)), ("base", text(h.base)), ("votes", number(h.votes)),
+            ("popularity", .Num(h.popularity)), ("first_submitted", number(h.submitted)), ("last_modified", number(h.modified)),
+        ]))
+    }
+    let answers = argghh.script.run(mut a, "SearchFilter", "", [("results", argghh.script.list(rows))]) catch {
+        argghh.app.Stop { message, .. } => {
+            a.out.error(message)
+            return hits
+        }
+    }
+    for v in answers {
+        let .Table(entries) = v else {
+            a.out.error("SearchFilter: callback must return nil or a table, got ${v.type_name()}")
+            return hits
+        }
+        let kept: Vec<argghh.search.Hit> = []
+        for e in entries {
+            let source = if e.value.get_view("source") is .Some(s) { s.to_str() ?? "" } else { "" }
+            let name = if e.value.get_view("name") is .Some(s) { s.to_str() ?? "" } else { "" }
+            for h in hits { if h.source == source && h.name == name { kept.push(h.clone()) } }
+        }
+        hits = move kept
+    }
+    hits
+}
+
+/// The line a `RenderAUR` or `RenderSync` hook makes for one result, if it makes one.
+pub fn render(mut a: argghh.app.App, r: argghh.db.Repos, hit: argghh.search.Hit, have: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let event = if hit.source == "aur" { "RenderAUR" } else { "RenderSync" }
+    let data: Vec<(str, lua.Value)> = match hit.origin {
+        .Aur(p) => [
+            ("name", text(p.name)), ("version", text(p.version)), ("description", text(p.description)), ("base", text(p.base)),
+            ("votes", number(p.votes)), ("popularity", .Num(p.popularity)), ("maintainer", text(p.maintainer)),
+            ("out_of_date", number(p.out_of_date)), ("first_submitted", number(p.first_submitted)), ("last_modified", number(p.last_modified)),
+            ("local_version", text(have)),
+        ],
+        .Repo(p) => [
+            ("repository", text(hit.source)), ("name", text(hit.name)), ("description", text(r.text(p, argghh.db.DESC))),
+            ("version", text(r.text(p, argghh.db.VERSION))), ("groups", argghh.script.texts(r.list(p, argghh.db.GROUPS))), ("local_version", text(have)),
+        ],
+    }
+    let answers = argghh.script.run(mut a, event, "", data) catch {
+        argghh.app.Stop { message, .. } => {
+            a.out.error(message)
+            return .None
+        }
+    }
+    if answers.len() == 0 { return .None }
+    answers[answers.len() - 1].to_str()
+}

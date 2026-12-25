@@ -1,0 +1,123 @@
+/// The upgrade list, and the question about what to leave out.
+namespace argghh.review
+
+pub struct Row {
+    name: str
+    repo: str
+    info: argghh.graph.Info
+    extra: str = ""
+}
+
+priv fn position(repos: Vec<str>, name: str) -> u64 {
+    for i in 0..repos.len() { if repos[i] == name { return i } }
+    repos.len()
+}
+
+priv fn in_order(repos: Vec<str>, a: Row, b: Row) -> Ordering {
+    if a.repo != b.repo {
+        let by_repo = position(repos, a.repo).cmp(position(repos, b.repo))
+        if by_repo != .Equal { return by_repo }
+        return a.repo.cmp(b.repo)
+    }
+    let folded = std.text.lower(a.name).cmp(std.text.lower(b.name))
+    if folded != .Equal { return folded }
+    a.name.cmp(b.name)
+}
+
+pub fn rows_of(g: argghh.graph.Graph, repos: Vec<str>) -> Vec<Row> {
+    let sync: Vec<Row> = []
+    let built: Vec<Row> = []
+    for name in g.names() {
+        let .Some(info) = g.info(name) else { continue }
+        let users = g.wanted_by(name)
+        let extra = ""
+        if users.len() > 0 && !info.upgrade && info.reason == .MakeDep {
+            let first: Vec<str> = [users[i].clone() for i in 0..std.num.min(2, users.len())]
+            if users.len() > 2 { first.push("...") }
+            extra = " (Make Dependency of ${std.text.join(first, ", ")})"
+        }
+        let repo = if info.source == .Aur { if info.devel { "devel" } else { "aur" } } else { info.repo.clone() }
+        let row = Row { name: name.clone(), repo, info: info.clone(), extra }
+        if info.source == .Sync { sync.push(move row) } else if info.source.is_built() { built.push(move row) }
+    }
+    sync.sort_by { x, y => in_order(repos, x, y) }
+    built.sort_by { x, y => in_order([], x, y) }
+    sync.append_move(move built)
+    sync
+}
+
+pub fn Row.is_pulled_in(r: Row) -> bool { r.info.have == "" && r.info.reason != .Explicit }
+
+priv fn print_rows(mut a: argghh.app.App, rows: Vec<Row>, numbered: bool) {
+    let digits = "${rows.len()}".len()
+    let widest_name: u64 = 0
+    let widest_version: u64 = 0
+    for r in rows {
+        widest_name = std.num.max(widest_name, r.repo.len() + r.name.len() + 1)
+        widest_version = std.num.max(widest_version, r.info.have.len())
+    }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let o = a.out
+        let versions = argghh.foreign.difference(o, r.info.have, r.info.version)
+        let lead = if numbered { o.magenta("${argghh.term.pad_left("${rows.len() - i}", digits)}  ") } else { std.text.repeat(" ", digits + 2) }
+        let gap = std.text.repeat(" ", widest_name - r.repo.len() - r.name.len() - 1)
+        let fill = std.text.repeat(" ", widest_version - r.info.have.len())
+        let age = o.age(r.info.modified, a.now)
+        let line = "$lead${o.bold(o.hashed(r.repo))}/${o.bold(r.name)}$gap  ${versions.0}$fill -> ${versions.1}${if age == "" { "" } else { " $age" }}"
+        a.out.line(line)
+        if r.extra != "" { a.out.line("${std.text.repeat(" ", digits)} ${r.extra}") }
+    }
+}
+
+priv fn split(rows: Vec<Row>) -> (Vec<Row>, Vec<Row>) {
+    let main: Vec<Row> = []
+    let pulled: Vec<Row> = []
+    for x in rows { if x.is_pulled_in() { pulled.push(x.clone()) } else { main.push(x.clone()) } }
+    (move main, move pulled)
+}
+
+/// Prints the numbered upgrades, after the packages that come along with them.
+pub fn show(mut a: argghh.app.App, repos: Vec<str>, g: argghh.graph.Graph) {
+    let rows = split(rows_of(g, repos))
+    let mark = a.out.bold(a.out.cyan("::"))
+    if rows.1.len() > 0 {
+        let noun = if rows.1.len() == 1 { "dependency" } else { "dependencies" }
+        let head = "$mark${a.out.bold(" ${rows.1.len()} ")}${a.out.bold("$noun will also be installed for this operation.")}"
+        a.out.line(head)
+        print_rows(mut a, rows.1, false)
+        a.out.line("")
+    }
+    let noun = if rows.0.len() == 1 { "package" } else { "packages" }
+    let head = "$mark${a.out.bold(" ${rows.0.len()} ")}${a.out.bold("$noun to upgrade/install.")}"
+    a.out.line(head)
+    print_rows(mut a, rows.0, true)
+}
+
+/// Removes the packages a choice names, by the numbers `show` printed or by repository.
+pub fn skip(repos: Vec<str>, mut g: argghh.graph.Graph, c: argghh.ranges.Choice) -> Vec<str> {
+    let main = split(rows_of(g, repos)).0
+    let removed: Vec<str> = []
+    for i in 0..main.len() {
+        let n = main.len() - i
+        let out = if c.is_positive() { c.says(main[i].repo) || c.includes(n) } else { !c.excludes(n) && !c.not_words.contains(main[i].repo) }
+        if out && g.has(main[i].name) { removed.append_move(g.prune(main[i].name)) }
+    }
+    removed
+}
+
+/// Lets hooks leave packages out, shows what is left, and with `review = "menus"` asks what to skip.
+pub fn exclude(mut a: argghh.app.App, r: argghh.db.Repos, mut g: argghh.graph.Graph) -> Vec<str> needs { std.sys.Host } fails { argghh.app.Stop } {
+    if g.len() == 0 { return [] }
+    let removed: Vec<str> = []
+    let hook = argghh.hooks.select_upgrades(mut a, rows_of(g, r.names))?
+    for name in hook.0 { if g.has(name) { removed.append_move(g.prune(name)) } }
+    if hook.1 || (removed.len() > 0 && split(rows_of(g, r.names)).0.len() == 0) { return removed }
+    show(mut a, r.names, g)
+    if a.asks_once() { return removed }
+    a.out.info("Packages to exclude: (eg: \"1 2 3\", \"1-3\", \"^4\" or repo name)")
+    a.out.warn("Excluding packages may cause partial upgrades and break systems")
+    let c = argghh.ranges.parse(a.out.ask(a.cfg.text("answerupgrade"), a.cfg.noconfirm))
+    if !c.is_empty() { removed.append_move(skip(r.names, mut g, c)) }
+    removed
+}

@@ -1,0 +1,72 @@
+/// `-Ps`: numbers about what is installed.
+namespace argghh.stats
+
+priv fn folder_size(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        total += st.len
+        if st.kind == .Dir { total += folder_size(path) }
+    }
+    total
+}
+
+pub fn run(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    let l = a.open_local()?
+    let index = argghh.pkgrepo.load(mut a, false)?
+    let foreign = argghh.db.foreign(l, r)
+    let asked: Vec<str> = []
+    for n in foreign { if !index.package(n).is_some() { asked.push(n.clone()) } }
+    let client = a.client()
+    let installed: Vec<argghh.db.Installed> = []
+    let folders: Vec<str> = a.conf.cache_dirs.clone()
+    folders.push(a.cfg.text("buildDir"))
+    let sizes: Vec<u64> = []
+    let answer: Result<Vec<argghh.aur.Pkg>, argghh.aur.Failed> = .Ok([])
+    scope {
+        let remote = fork { client.info(asked)? }
+        installed = l.all()
+        sizes = std.tasks.par_map(folders, { f => folder_size(f) })
+        answer = std.tasks.Task.join(move remote)
+    }
+    let explicit: u64 = 0
+    let total: u64 = 0
+    for p in installed {
+        if p.explicit { explicit += 1 }
+        total += p.isize
+    }
+    let rule = a.out.bold(a.out.cyan("==========================================="))
+    a.out.info("argh version v${argghh.app.VERSION}")
+    a.out.line(rule)
+    let rows: Vec<(str, str)> = [
+        ("Total installed packages", "${installed.len()}"), ("Foreign installed packages", "${foreign.len()}"),
+        ("Explicitly installed packages", "$explicit"), ("Total Size occupied by packages", argghh.term.human(total)),
+    ]
+    for i in 0..a.conf.cache_dirs.len() { rows.push(("Size of pacman cache ${folders[i]}", argghh.term.human(sizes[i]))) }
+    rows.push(("Size of argh cache ${folders[folders.len() - 1]}", argghh.term.human(sizes[sizes.len() - 1])))
+    for row in rows {
+        let value = a.out.cyan(row.1)
+        a.out.info("${row.0}: $value")
+    }
+    a.out.line(rule)
+    a.out.info("Ten biggest packages:")
+    installed.sort_by { x, y => y.isize.cmp(x.isize) }
+    if installed.len() >= 10 {
+        for i in 0..10 {
+            let row = "${a.out.bold(installed[i].name)}: ${a.out.cyan(argghh.term.human(installed[i].isize))}"
+            a.out.line(row)
+        }
+    }
+    a.out.line(rule)
+    let warnings = argghh.foreign.Warnings {}
+    match answer {
+        .Ok(packages) => {
+            for pkg in packages { for have in installed { if have.name == pkg.name { warnings.add(a, have, pkg) } } }
+        },
+        .Err(e) => fail argghh.app.stop(e.reason),
+    }
+    warnings.print(mut a.out)
+}
