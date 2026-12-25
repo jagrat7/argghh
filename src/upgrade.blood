@@ -1,0 +1,190 @@
+namespace argghh.upgrade
+
+@derive(Copy, Eq)
+pub enum Filter { All, Explicit, Dependencies }
+
+priv fn Filter.keeps(f: Filter, explicit: bool) -> bool { f == .All || (f == .Explicit) == explicit }
+
+/// What a system upgrade would change, before anything is resolved or installed.
+pub struct Plan {
+    swaps: Vec<argghh.db.Upgrade> = []
+    sync: Vec<argghh.db.Upgrade> = []
+    aur: Vec<(argghh.aur.Pkg, argghh.graph.Info)> = []
+    own: Vec<(argghh.pkgrepo.Entry, argghh.aur.Pkg, argghh.graph.Info)> = []
+    warnings: argghh.foreign.Warnings = argghh.foreign.Warnings {}
+}
+
+priv fn note_ignored(mut a: argghh.app.App, p: argghh.db.Installed, version: str) {
+    let shown = argghh.foreign.difference(a.out, p.version, version)
+    let name = a.out.cyan(p.name)
+    a.out.warn("$name: ignoring package upgrade (${shown.0} => ${shown.1})")
+}
+
+priv fn reason_of(p: argghh.db.Installed) -> argghh.graph.Reason { if p.explicit { .Explicit } else { .Dep } }
+
+/// Finds upgrades in the repositories, the PKGBUILD repositories and the AUR.
+pub fn plan(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, own: argghh.pkgrepo.Index, mut store: argghh.vcs.Store, mut aur: argghh.aur.Lookup, downgrade: bool, filter: Filter, loud: bool) -> Plan needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let p = Plan {}
+    let foreign = argghh.db.foreign(l, r)
+    let replaced: Set<str> = Set.new()
+    if a.cfg.mode.has_repo() {
+        if loud { a.out.operation("Searching databases for updates...") }
+        let has_groups = a.conf.ignore_groups.len() > 0
+        let found = argghh.db.upgrades(l, r, downgrade, { name => a.ignores(name, if has_groups { group_names(r, name) } else { [] }) })
+        if loud { for w in found.1 { a.out.warn(w) } }
+        for u in found.0 {
+            for x in r.list(u.pkg, argghh.db.REPLACES) { let _ = replaced.insert(argghh.dep.parse(x).name.clone()) }
+            if filter != .All {
+                let .Some(have) = l.get(u.name) else { continue }
+                if !filter.keeps(have.explicit) { continue }
+            }
+            p.sync.push(u.clone())
+        }
+    }
+    if a.cfg.mode.has_repo() {
+        for x in argghh.db.replacements(l, r) {
+            let groups = if l.get(x.name) is .Some(old) { old.groups.clone() } else { [] }
+            if !a.ignores(x.want, r.list(x.pkg, argghh.db.GROUPS)) && !a.ignores(x.name, groups) { p.swaps.push(x.clone()) }
+        }
+        for x in p.swaps { let _ = replaced.insert(x.name.clone()) }
+    }
+    if !a.cfg.mode.has_aur() { return p }
+    let mine: Vec<str> = []
+    let asked: Vec<str> = []
+    for name in foreign {
+        if replaced.contains(name) { continue }
+        if own.package(name).is_some() { mine.push(name.clone()) } else { asked.push(name.clone()) }
+    }
+    asked.retain({ n => !(n.ends_with("-debug") && mine.contains(n[..n.len() - 6].clone())) })
+    if loud { a.out.operation("Searching AUR for updates...") }
+    a.out.flush()
+    let here = asked.clone()
+    here.append_cloned(mine)
+    let installed: Vec<argghh.db.Installed> = []
+    let answer: Result<(), argghh.aur.Failed> = .Ok(())
+    let unwanted = std.sync.Atomic.new(false)
+    let client = a.client()
+    let unasked = aur.unasked(asked)
+    let devel: Vec<str> = []
+    scope {
+        let remote = fork { argghh.aur.learn_apart(client, unasked, unwanted) }
+        for n in here { if l.get(n) is .Some(x) { installed.push(x.clone()) } }
+        if a.cfg.on("devel") {
+            if loud { a.out.operation("Checking development packages...") }
+            if foreign.len() > 0 && store.packages.len() == 0 {
+                a.out.warn("no development package info saved, so no development package will be checked for updates; run 'argh -Y --gendb' once to build it")
+            }
+            devel = store.outdated(mut a, foreign)
+        }
+        let (learned, outcome) = std.tasks.Task.join_ok(move remote)
+        aur.absorb(move learned)
+        answer = move outcome
+    }
+    if answer is .Err(e) { fail argghh.app.stop(e.reason) }
+    if a.cfg.on("devel") { store.keep_only(foreign) }
+    for have in installed {
+        if own.package(have.name) is .Some(i) {
+            plan_own(mut a, mut p, own.entries[i], have, devel.contains(have.name), downgrade, filter)
+            continue
+        }
+        let ignored = a.ignores(have.name, have.groups)
+        let .Some(pkg) = aur.known.lookup(have.name) else {
+            let main = if have.name.ends_with("-debug") { have.name[..have.name.len() - 6].clone() } else { have.name.clone() }
+            if !ignored && !aur.known.contains(main) { p.warnings.missing.push(have.name.clone()) }
+            continue
+        }
+        p.warnings.add(a, have, pkg)
+        let changed = devel.contains(have.name)
+        let order = argghh.vercmp.compare(have.version, pkg.version)
+        if !changed && order >= 0 && !(downgrade && order > 0) { continue }
+        let version = if changed { "latest-commit" } else { pkg.version.clone() }
+        if ignored {
+            note_ignored(mut a, have, version)
+        } else if filter.keeps(have.explicit) {
+            let info = argghh.graph.Info {
+                upgrade: true,
+                devel: changed,
+                version,
+                have: have.version.clone(),
+                ..argghh.resolve.build_info(pkg, reason_of(have))
+            }
+            p.aur.push((pkg, info))
+        }
+    }
+    p
+}
+
+priv fn group_names(r: argghh.db.Repos, name: str) -> Vec<str> {
+    match r.find(name) {
+        .Some(p) => r.list(p, argghh.db.GROUPS),
+        .None => [],
+    }
+}
+
+priv fn plan_own(mut a: argghh.app.App, mut p: Plan, entry: argghh.pkgrepo.Entry, have: argghh.db.Installed, changed: bool, downgrade: bool, filter: Filter) {
+    let order = argghh.vercmp.compare(entry.info.version(), have.version)
+    if !changed && (order == 0 || (order < 0 && !downgrade)) { return }
+    let version = if changed { "latest-commit" } else { entry.info.version() }
+    if a.ignores(have.name, have.groups) {
+        note_ignored(mut a, have, version)
+        return
+    }
+    if !filter.keeps(have.explicit) { return }
+    for pkg in entry.info.as_packages(a.conf.architectures) {
+        if pkg.name != have.name { continue }
+        let info = argghh.graph.Info {
+            upgrade: true,
+            devel: changed,
+            version: version.clone(),
+            have: have.version.clone(),
+            ..argghh.resolve.own_info(entry, pkg, reason_of(have))
+        }
+        p.own.push((entry.clone(), pkg.clone(), info))
+    }
+}
+
+/// `-Qu`: prints the upgrades. Answers 1 when there are none, or when a target isn't installed.
+pub fn list(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let explicit = a.args.has("e explicit")
+    let deps = a.args.has("d deps")
+    if explicit && deps { fail argghh.app.stop("invalid option: '--deps' and '--explicit' may not be used together") }
+    let filter: Filter = if explicit { .Explicit } else if deps { .Dependencies } else { .All }
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    let l = a.open_local()?
+    let own = argghh.pkgrepo.load(mut a, false)?
+    let store = argghh.vcs.load(a.vcs_path())?
+    let lookup = argghh.aur.Lookup { client: a.client() }
+    let quiet = argghh.app.App { out: argghh.term.Out { color: a.out.color }, ..a.clone() }
+    let foreign = argghh.db.foreign(l, r)
+    let only_native = a.args.has("n native") || (a.args.targets.len() > 0 && !a.args.targets.any({ t => foreign.contains(t) }))
+    if only_native && a.cfg.mode.has_repo() { quiet.cfg.mode = .Repo }
+    let p = plan(mut quiet, r, l, own, mut store, mut lookup, a.args.twice("u upgrades"), filter, false)?
+    let rows: Vec<(str, str, str, i64)> = []
+    if !a.args.has("m foreign") { for u in p.sync { rows.push((u.name.clone(), u.have.clone(), u.want.clone(), 0)) } }
+    if !a.args.has("n native") {
+        for x in p.aur { rows.push((x.0.name.clone(), x.1.have.clone(), x.1.version.clone(), x.0.last_modified)) }
+        for x in p.own { rows.push((x.1.name.clone(), x.2.have.clone(), x.2.version.clone(), 0)) }
+    }
+    let shown: u64 = 0
+    for row in rows {
+        if a.args.targets.len() > 0 && !a.args.targets.contains(row.0) { continue }
+        shown += 1
+        if a.args.has("q quiet") {
+            a.out.line(row.0)
+            continue
+        }
+        let age = a.out.age(row.3, a.now)
+        let o = a.out
+        let line = "${o.bold(row.0)} ${o.bold(o.green(row.1))} -> ${o.bold(o.green(row.2))}${if age == "" { "" } else { " $age" }}"
+        a.out.line(line)
+    }
+    let absent = false
+    for t in a.args.targets.clone() {
+        if !l.has(t) {
+            absent = true
+            a.out.error("package '$t' was not found")
+        }
+    }
+    if absent || shown == 0 { 1 } else { 0 }
+}

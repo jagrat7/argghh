@@ -1,0 +1,727 @@
+/// Installs a resolved set of packages: gets build files, asks, builds with makepkg, installs with pacman.
+namespace argghh.install
+
+/// Build folders cloned or updated at the same time. Each may open a connection to the AUR.
+const DOWNLOADS: u64 = 4
+
+pub struct Job {
+    builds: Vec<argghh.menu.Build> = []
+    make_deps: Vec<str> = []
+    failed: Vec<(str, str)> = []
+    download_only: bool = false
+    install_built: bool = true
+    rebuild: str = "no"
+    targets: Vec<str> = []
+    excluded: Vec<str> = []
+    done: Vec<str> = []
+    /// Set when going on with the next layer would be wrong: pacman failed or was told no, or build files changed.
+    is_over: bool = false
+}
+
+pub fn argghh.app.App.makepkg(a: argghh.app.App, dir: str, extra: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [a.cfg.text("makepkgbin")]
+    argv.append_move(argghh.app.words(a.cfg.text("mflags")))
+    let conf = a.cfg.text("makepkgconf")
+    if conf != "" {
+        argv.push("--config")
+        argv.push(conf)
+    }
+    argv.append_cloned(extra)
+    a.as_user(argv, dir)
+}
+
+priv fn present(mut a: argghh.app.App, layers: Vec<Vec<argghh.graph.Named>>, mut job: Job) {
+    let groups: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+    for layer in layers {
+        for n in layer {
+            let key = "${n.info.source.label()} ${n.info.reason.label()}"
+            let shown = a.out.cyan(if n.info.version == "" { n.name.clone() } else { "${n.name}-${n.info.version}" })
+            let list = groups.get_cloned(key) ?? []
+            list.push(shown)
+            groups.insert(key, move list)
+            if n.info.reason == .MakeDep { job.make_deps.push(n.name.clone()) }
+        }
+    }
+    for key in groups.keys() {
+        let list = groups.get_cloned(key) ?? []
+        let head = a.out.bold("$key (${list.len()}):")
+        a.out.line("$head ${std.text.join(list, ", ")}")
+    }
+}
+
+priv fn has_current_files(mut a: argghh.app.App, info: argghh.graph.Info) -> bool needs { std.sys.Fs } {
+    let current = argghh.fetch.is_current(a, info.base, info.version)
+    if current {
+        let shown = a.out.cyan(info.base)
+        a.out.operation("PKGBUILD up to date, skipping download: $shown")
+    }
+    current
+}
+
+/// Clones or updates AUR build folders, several at a time. Answers the ones that are new.
+pub fn download(mut a: argghh.app.App, bases: Vec<str>, mut files: argghh.incoming.Incoming, mut session: argghh.net.Session) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let into = a.cfg.text("buildDir")
+    let site = a.cfg.text("aururl")
+    for b in bases { if !files.has(b) { files.want(mut session, b, argghh.fetch.commit(a, b)) } }
+    let kept: Vec<Option<argghh.net.Kept>> = []
+    for bundle in files.finish(mut session, bases) { kept.push(if bundle is .Some(b) { argghh.net.keep(b) } else { .None }) }
+    let paths: Vec<str> = [if k is .Some(x) { x.path() } else { "" } for k in kept]
+    let view = a.clone()
+    let answers = std.tasks.for_n_bounded(bases.len(), DOWNLOADS, { i => try { argghh.fetch.repository(view, "$site/${bases[i]}.git", argghh.names.PkgName.check(bases[i])?, into, false, [], paths[i])? } })
+    for k in kept { if k is .Some(x) { x.drop() } }
+    let problems: Vec<str> = []
+    let fresh: Vec<str> = []
+    let done: u64 = 0
+    for i in 0..bases.len() {
+        let shown = a.out.cyan(bases[i])
+        match answers[i] {
+            .Ok(is_new) => {
+                done += 1
+                if is_new { fresh.push(bases[i].clone()) }
+                a.out.operation("($done/${bases.len()}) Downloaded PKGBUILD: $shown")
+            },
+            .Err(e) => {
+                a.out.operation("($done/${bases.len()}) Failed to download PKGBUILD: $shown")
+                problems.push(e.message.clone())
+            },
+        }
+    }
+    if problems.len() > 0 { fail argghh.app.stop(std.text.join(problems, "\n")) }
+    fresh
+}
+
+/// Decides where each package base is built, and downloads what is missing.
+pub fn collect(mut a: argghh.app.App, layers: Vec<Vec<argghh.graph.Named>>, mut files: argghh.incoming.Incoming, mut session: argghh.net.Session) -> Vec<argghh.menu.Build> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let builds: Vec<argghh.menu.Build> = []
+    let wanted: Vec<str> = []
+    for layer in layers {
+        for n in layer {
+            if !n.info.source.is_built() || builds.any({ b => b.base == n.info.base }) { continue }
+            let own = n.info.source != .Aur
+            let dir = if n.info.source == .Aur { argghh.names.PkgName.check(n.info.base)?.folder_in(a.cfg.text("buildDir")) } else { n.info.dir.clone() }
+            if n.info.source == .Aur && !has_current_files(mut a, n.info) { wanted.push(n.info.base.clone()) }
+            builds.push(argghh.menu.Build { base: n.info.base.clone(), dir, is_own: own, from_repo: n.info.source == .PkgbuildRepo })
+        }
+    }
+    let fresh = download(mut a, wanted, mut files, mut session)?
+    for b in mut builds { b.is_new = fresh.contains(b.base) }
+    builds
+}
+
+/// Brings build folders that were here before to the AUR's version. Undoes what an earlier build did to them.
+priv fn settle(a: argghh.app.App, builds: Vec<argghh.menu.Build>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let old: Vec<argghh.menu.Build> = []
+    for b in builds { if !b.is_new { old.push(b.clone()) } }
+    let answers = std.tasks.par_map_dynamic(old, 1, { b => try settle_one(a, b) })
+    for x in answers { if x is .Err(e) { fail argghh.app.stop(e.message) } }
+}
+
+priv fn settle_one(a: argghh.app.App, b: argghh.menu.Build) needs { std.sys.Process, std.sys.Fs } fails { argghh.app.Stop } {
+    if !(std.sys.Fs.exists(std.path.join(b.dir, ".git")) ?? false) { return }
+    if a.git(b.dir, ["rev-parse", "--verify", "--quiet", "@{upstream}"]).code != 0 { return }
+    for line in ["reset --hard HEAD", "merge --no-edit --ff"] {
+        let done = a.git(b.dir, argghh.app.words(line))
+        if done.code != 0 { fail argghh.app.stop("error updating ${b.dir}: ${done.stderr.trim()}") }
+    }
+}
+
+/// Files that changed meanwhile must not run here either. The build stops for them later.
+priv fn fetch_sources(mut a: argghh.app.App, builds: Vec<argghh.menu.Build>) needs { std.sys.Host, std.tasks.Tasks } {
+    let extra: Vec<str> = ["--verifysource", "--skippgpcheck", "-f"]
+    if !a.cfg.on("keepSrc") { extra.push("-Cc") }
+    let limit = a.cfg.number("maxconcurrentdownloads")
+    if limit == 1 || builds.len() < 2 {
+        for b in builds {
+            let argv = a.makepkg(b.dir, extra)
+            if (try require_pinned(a, b)).is_err() || a.show(argv, b.dir) != 0 { a.out.error("error downloading sources: ${b.dir}") }
+        }
+        return
+    }
+    a.out.flush()
+    let view = a.clone()
+    let each: u64 = if limit <= 0 { 1 } else { std.num.max(1, builds.len() / limit.to_u64()) }
+    let codes = std.tasks.par_map_dynamic(builds, each, { b =>
+        let own = view.clone()
+        if (try require_pinned(own, b)).is_err() { return 1 }
+        let argv = own.makepkg(b.dir, extra)
+        own.show(argv, b.dir)
+    })
+    for i in 0..builds.len() { if codes[i] != 0 { a.out.error("error downloading sources: ${builds[i].dir}") } }
+}
+
+priv fn gpg_argv(a: argghh.app.App, words: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [a.cfg.text("gpgbin")]
+    argv.append_move(argghh.app.words(a.cfg.text("gpgflags")))
+    argv.append_cloned(words)
+    a.as_user(argv, "")
+}
+
+/// Whether text is a PGP fingerprint or key id. makepkg refuses anything else by itself.
+priv fn is_key(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) { return false } }
+    text.len() >= 8
+}
+
+/// PGP keys the builds check signatures with that aren't in the keyring, and what needs each.
+priv fn missing_keys(a: argghh.app.App, infos: Vec<argghh.srcinfo.Srcinfo>) -> Vec<(str, str)> needs { std.sys.Process } {
+    let users: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+    if !a.cfg.on("pgpfetch") { return [] }
+    for s in infos {
+        for x in s.list("validpgpkeys") {
+            let key = std.text.upper(x.value)
+            if !is_key(key) { continue }
+            let list = users.get_cloned(key) ?? []
+            if list.len() == 0 && argghh.app.capture(gpg_argv(a, ["--list-keys", key.clone()]), "").code == 0 { continue }
+            list.push(s.base.clone())
+            users.insert(key.clone(), move list)
+        }
+    }
+    [(key.clone(), std.text.join(users.get_cloned(key) ?? [], "  ")) for key in users.keys()]
+}
+
+priv fn import_keys(mut a: argghh.app.App, keys: Vec<(str, str)>) needs { std.sys.Host } fails { argghh.app.Stop } {
+    if keys.len() == 0 { return }
+    a.out.operation("Importing keys with gpg...")
+    let words: Vec<str> = ["--recv-keys"]
+    for k in keys { words.push(k.0.clone()) }
+    if a.show(gpg_argv(a, words), "") != 0 { fail argghh.app.stop("problem importing keys") }
+}
+
+/// yay's question about missing keys, for `review = "menus"`.
+priv fn confirm_keys(mut a: argghh.app.App, keys: Vec<(str, str)>) -> bool needs { std.sys.Stdio } {
+    a.out.operation("PGP keys need importing:")
+    for k in keys {
+        let line = "${a.out.cyan(k.0)}, required by: ${a.out.cyan(k.1)}"
+        a.out.warn(line)
+    }
+    a.out.confirm("Import?", true, a.cfg.noconfirm)
+}
+
+struct Archives {
+    version: str
+    files: Vec<(str, str)>
+}
+
+/// The archives makepkg will write, by package name.
+priv fn archives(a: argghh.app.App, dir: str) -> Archives needs { std.sys.Host } fails { argghh.app.Stop } {
+    let listed = argghh.app.capture(a.makepkg(dir, ["--packagelist", "--ignorearch"]), dir)
+    if listed.code != 0 { fail argghh.app.stop(listed.stderr.trim()) }
+    let out = Archives { version: "", files: [] }
+    for line in listed.stdout.lines() {
+        if line == "" { continue }
+        let file = line.split("/")
+        let parts = file[file.len() - 1].split("-")
+        if parts.len() < 4 { fail argghh.app.stop("cannot find package name: $line") }
+        let n = parts.len()
+        let name: Vec<str> = [parts[i].clone() for i in 0..n - 3]
+        out.version = "${parts[n - 3]}-${parts[n - 2]}"
+        out.files.push((std.text.join(name, "-"), line.clone()))
+    }
+    if out.files.len() == 0 { fail argghh.app.stop("could not find any package archives listed in $dir") }
+    out
+}
+
+priv fn changed(b: argghh.menu.Build) -> argghh.app.Stop { argghh.app.stop("the build files of ${b.base} changed after you agreed to them, so they were not used") }
+
+priv fn require_pinned(a: argghh.app.App, b: argghh.menu.Build) needs { std.sys.Fs, std.sys.Process } fails { argghh.app.Stop } {
+    if b.pin is .Some(p) { if !p.holds(a, b.dir) { fail changed(b) } }
+}
+
+/// Stops the whole install when build files aren't the ones the user agreed to.
+priv fn check_pins(a: argghh.app.App, mut job: Job, builds: Vec<argghh.menu.Build>) needs { std.sys.Fs, std.sys.Process } fails { argghh.app.Stop } {
+    for b in builds {
+        if b.pin is .Some(p) {
+            if p.holds(a, b.dir) { continue }
+            job.is_over = true
+            fail changed(b)
+        }
+    }
+}
+
+/// Notes the build files that are on the screen next. The user's own folders are not shown, and not checked.
+priv fn pin(a: argghh.app.App, mut builds: Vec<argghh.menu.Build>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let pins = std.tasks.par_map_dynamic(builds, 1, { b => if b.is_own && !b.from_repo { Option<argghh.pins.Pin>.None } else { Option.Some(argghh.pins.take(a, b.dir)) } })
+    for i in 0..builds.len() { builds[i].pin = pins[i].clone() }
+}
+
+/// Asks again about build files that the user's own hook changed after the screen.
+priv fn review_hooked(mut a: argghh.app.App, mut job: Job) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    for b in mut job.builds {
+        if b.pin is .Some(p) {
+            if p.holds(a, b.dir) { continue }
+            let now = argghh.pins.take(a, b.dir)
+            if !a.cfg.noconfirm {
+                let text = if b.from_repo { argghh.menu.whole(a, b)? } else { argghh.menu.changes(a, b)?.1 }
+                a.out.operation("Your AURPostDownload hook changed the build files of ${b.base}")
+                a.out.text("$text\n")
+                if !a.out.confirm("Build them like this?", false, false) { fail argghh.app.stop("nothing was installed") }
+            }
+            b.pin = .Some(move now)
+        }
+    }
+}
+
+/// Builds one package base. Answers no archives when it is already installed or only downloaded.
+priv fn build(mut a: argghh.app.App, job: Job, l: argghh.db.Local, b: argghh.menu.Build, is_target: bool) -> Vec<(str, str)> needs { std.sys.Host } fails { argghh.app.Stop } {
+    let prepare: Vec<str> = ["--nobuild", "-f"]
+    if !a.cfg.on("keepSrc") { prepare.push("-C") }
+    prepare.push("--ignorearch")
+    let argv = a.makepkg(b.dir, prepare)
+    let prepared = a.show(argv, b.dir)
+    if prepared != 0 { fail argghh.app.Stop { message: "makepkg exited with status $prepared" } }
+    // Every run of makepkg runs what is in the PKGBUILD, also one that only asks for names.
+    require_pinned(a, b)?
+    let made = archives(a, b.dir)?
+    let shown = a.out.cyan("${b.base}-${made.version}")
+    let installed = a.args.has("needed") && !made.files.any({ f => !f.0.ends_with("-debug") && l.version(f.0) != .Some(made.version.clone()) })
+    let on_disk = true
+    for f in made.files { if !f.0.ends_with("-debug") && !(std.sys.Fs.exists(f.1) ?? false) { on_disk = false } }
+    let reuse = on_disk && (job.rebuild == "no" || (job.rebuild == "yes" && !is_target))
+    let extra: Vec<str> = if installed || job.download_only {
+        made.files = []
+        a.out.warn("$shown is up to date -- skipping")
+        ["--nobuild", "--noextract", "--ignorearch"]
+    } else if reuse {
+        a.out.warn("$shown already made -- skipping build")
+        ["--nobuild", "--noextract", "--ignorearch"]
+    } else {
+        ["-f", "--noconfirm", "--noextract", "--noprepare", "--holdver", "--ignorearch"]
+    }
+    if !a.cfg.on("keepSrc") { extra.push("-c") }
+    require_pinned(a, b)?
+    let compile = a.makepkg(b.dir, extra)
+    let code = a.show(compile, b.dir)
+    if code != 0 { fail argghh.app.Stop { message: "makepkg exited with status $code" } }
+    made.files.clone()
+}
+
+priv fn mark(mut a: argghh.app.App, names: Vec<str>, explicit: bool) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    if names.len() == 0 { return }
+    let args = a.args.globals()
+    let kind = if explicit { "asexplicit" } else { "asdeps" }
+    for word in ["q", "D", kind] { args.add(word, "") catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    args.targets = names.clone()
+    if a.pacman(args, a.cfg.noconfirm) != 0 {
+        fail argghh.app.stop("error updating package install reason to ${if explicit { "explicit" } else { "dependency" }}")
+    }
+}
+
+/// How pacman is told about a repository package. A group can have members in several repositories, and names none then.
+priv fn target_of(n: argghh.graph.Named) -> str { if n.info.repo == "" { n.name.clone() } else { "${n.info.repo}/${n.name}" } }
+
+/// Whether a package counts as a dependency once installed, given the flags on the command line.
+priv fn as_dependency(a: argghh.app.App, job: Job, n: argghh.graph.Named) -> bool {
+    if n.info.reason == .Explicit { return a.args.has("asdeps") }
+    !(a.args.has("asexplicit") && job.targets.contains(n.name))
+}
+
+/// Whether pacman's plan still has only what the user agreed to, now that the databases are different. An earlier step of
+/// the same install changes them too.
+priv fn still_covers(a: argghh.app.App, job: Job, approval: argghh.approve.Approval, targets: Vec<str>, upgrade: bool) -> bool needs { std.sys.Host, std.tasks.Tasks } {
+    let now = argghh.approve.databases(a)
+    if !approval.is_stale(now) { return false }
+    let l = a.open_local() catch { argghh.app.Stop { .. } => return false }
+    let r = a.open_repos_checked() catch { argghh.app.Stop { .. } => return false }
+    let again = argghh.approve.preview(a, r, l.all(), argghh.approve.ask_pacman(a, targets, upgrade, job.excluded), upgrade, [])
+    argghh.db.close(move r)
+    approval.covers_again(again, targets.len() > 0) && argghh.approve.databases(a) == now
+}
+
+priv fn install_sync(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, layer: Vec<argghh.graph.Named>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let deps: Vec<str> = []
+    let explicit: Vec<str> = []
+    let targets: Vec<str> = []
+    let upgrade = false
+    for n in layer {
+        if n.info.source != .Sync { continue }
+        if n.info.upgrade {
+            upgrade = true
+            continue
+        }
+        targets.push(target_of(n))
+        if n.info.is_group { continue }
+        if as_dependency(a, job, n) { deps.push(n.name.clone()) } else { explicit.push(n.name.clone()) }
+    }
+    if targets.len() == 0 && !upgrade { return }
+    let args = a.args.clone()
+    args.remove("asdeps asexplicit i install y refresh")
+    if !upgrade { args.remove("u sysupgrade") }
+    args.op = "S"
+    args.targets = move targets
+    if a.cfg.mode == .Aur { args.remove("u sysupgrade") }
+    if job.excluded.len() > 0 {
+        args.add("ignore", std.text.join(job.excluded, ",")) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) }
+    }
+    let covered = false
+    loop {
+        if approval.names_removals() { a.get_ready() catch { argghh.app.Stop { message, code } => {
+                job.is_over = true
+                fail argghh.app.Stop { message, code }
+            } } }
+        covered = approval.covers_repos(argghh.approve.databases(a)) || still_covers(a, job, approval, args.targets, upgrade)
+        if !approval.names_removals() || !a.is_locked() { break }
+    }
+    if approval.is_stale(argghh.approve.databases(a)) && !covered { a.out.warn("The package databases changed after you agreed, so pacman will ask.") }
+    if a.pacman(args, covered) != 0 {
+        job.is_over = true
+        fail argghh.app.stop("error installing repo packages")
+    }
+    for n in layer { if n.info.source == .Sync { job.done.push(n.name.clone()) } }
+    if job.download_only { return }
+    mark(mut a, deps, false)?
+    mark(mut a, explicit, true)?
+}
+
+/// Finished archives that aren't what the screen said: another version than their `.SRCINFO` has, or another package.
+/// A `pkgver()` function is there to find out the version while building, so that one may differ.
+priv fn unexpected(archives: Vec<argghh.aur.Pkg>, layer: Vec<argghh.graph.Named>, moving: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in archives {
+        let fits = layer.any({ n =>
+            let named = p.name == n.name || p.name == "${n.name}-debug" || p.name == "${n.info.base}-debug"
+            named && n.info.source.is_built() && (p.version == n.info.version || moving.contains(n.info.base))
+        })
+        if !fits { out.push("${p.name}-${p.version}") }
+    }
+    out
+}
+
+/// Installed packages that these finished archives can't be installed next to.
+priv fn real_conflicts(a: argghh.app.App, archives: Vec<argghh.aur.Pkg>) -> Vec<(str, str)> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let installed = a.open_local()?.all()
+    let coming: Vec<str> = [p.name.clone() for p in archives]
+    let out: Vec<(str, str)> = []
+    for p in archives { for old in argghh.approve.clashes(p, installed, coming) { out.push((p.name.clone(), old.clone())) } }
+    out
+}
+
+priv fn install_built(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, layer: Vec<argghh.graph.Named>, last: bool) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let made: std.OrderedMap<str, Vec<(str, str)>> = std.OrderedMap.new()
+    let files: Vec<str> = []
+    let deps: Vec<str> = []
+    let explicit: Vec<str> = []
+    for n in layer {
+        if !n.info.source.is_built() { continue }
+        let base = n.info.base.clone()
+        if !made.get_view(base).is_some() {
+            let at = job.builds.find_index({ b => b.base == base }) ?? 0
+            check_pins(a, mut job, [job.builds[at].clone()])?
+            let is_target = layer.any({ m => m.info.base == base && job.targets.contains(m.name) })
+            let result: Result<Vec<(str, str)>, argghh.app.Stop> = try build(mut a, job, l, job.builds[at], is_target)
+            match result {
+                .Ok(list) => made.insert(base.clone(), list.clone()),
+                .Err(e) => {
+                    check_pins(a, mut job, [job.builds[at].clone()])?
+                    if !last { fail argghh.app.stop("error making: $base - ${e.message}") }
+                    a.out.error("error making: $base - ${e.message}")
+                    for m in layer { if m.info.source.is_built() && m.info.base == base { job.failed.push((m.name.clone(), e.message.clone())) } }
+                    made.insert(base.clone(), [])
+                    continue
+                },
+            }
+        }
+        let list = made.get_cloned(base) ?? []
+        if list.len() == 0 {
+            if !job.failed.any({ f => f.0 == n.name }) {
+                let shown = a.out.cyan(base)
+                a.out.warn("nothing to install for $shown")
+            }
+            continue
+        }
+        let own = false
+        for f in list {
+            let is_debug = f.0 == "${n.name}-debug" || f.0 == "$base-debug"
+            if (f.0 != n.name && !is_debug) || files.contains(f.1) { continue }
+            let there = std.sys.Fs.exists(f.1) ?? false
+            if !there && !is_debug { fail argghh.app.stop("the PKGDEST for ${n.name} is listed by makepkg but does not exist: ${f.1}") }
+            if !there { continue }
+            files.push(f.1.clone())
+            if is_debug { deps.push(f.0.clone()) } else { own = true }
+        }
+        if !own { fail argghh.app.stop("could not find PKGDEST for: ${n.name}") }
+        if as_dependency(a, job, n) { deps.push(n.name.clone()) } else { explicit.push(n.name.clone()) }
+    }
+    if files.len() == 0 || !job.install_built { return }
+    let args = a.args.clone()
+    args.remove("confirm noconfirm c clean i install q quiet y refresh u sysupgrade w downloadonly asdeps asexplicit")
+    args.op = "U"
+    let archives: Vec<argghh.aur.Pkg> = if approval.names_removals() { [argghh.approve.read_archive(f)? for f in files] } else { [] }
+    let removes: Vec<(str, str)> = []
+    loop {
+        if approval.names_removals() { a.get_ready() catch { argghh.app.Stop { message, code } => {
+                job.is_over = true
+                fail argghh.app.Stop { message, code }
+            } } }
+        removes = real_conflicts(a, archives)?
+        if !approval.names_removals() || !a.is_locked() { break }
+    }
+    let odd = unexpected(archives, layer, [b.base.clone() for b in job.builds if argghh.pins.has_pkgver(std.sys.Fs.read_text(std.path.join(b.dir, "PKGBUILD")) catch { _ => "" })])
+    for x in odd { a.out.warn("The build made $x, which is not what its build files said. pacman will ask.") }
+    for x in approval.surprises(removes) { a.out.warn("${x.0} conflicts with ${x.1}, which its build files did not mention. pacman will ask.") }
+    if approval.may_replace(removes) { args.add("ask", argghh.approve.REPLACE_CONFLICTS) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    args.targets = files.clone()
+    if a.pacman(args, approval.covers_built(removes) && odd.len() == 0) != 0 {
+        job.is_over = true
+        fail argghh.app.stop("error installing: ${std.text.join(files, " ")}")
+    }
+    for n in layer { if n.info.source.is_built() && !job.failed.any({ f => f.0 == n.name }) { job.done.push(n.name.clone()) } }
+    mark(mut a, deps, false)?
+    mark(mut a, explicit, true)?
+}
+
+/// Whether to remove make dependencies afterwards, asked before the build starts.
+priv fn wants_make_removed(mut a: argghh.app.App, job: Job) -> bool needs { std.sys.Stdio } {
+    if job.make_deps.len() == 0 || job.download_only { return false }
+    match a.cfg.text("removemake") {
+        "yes" => true,
+        "no" => false,
+        mode => a.out.confirm("Remove make dependencies after install?", mode == "askyes", a.cfg.noconfirm),
+    }
+}
+
+priv fn clean_after(mut a: argghh.app.App, builds: Vec<argghh.menu.Build>) needs { std.sys.Host } {
+    a.out.line("removing untracked AUR files from cache...")
+    for i in 0..builds.len() {
+        if builds[i].is_own { continue }
+        let shown = a.out.cyan(builds[i].dir)
+        a.out.operation("Cleaning (${i + 1}/${builds.len()}): $shown")
+        let reset = a.git(builds[i].dir, ["reset", "--hard", "HEAD"])
+        if reset.code != 0 { a.out.error("error resetting ${builds[i].dir}: ${reset.stderr}") }
+        let argv = a.git_argv(builds[i].dir, ["clean", "-fx", "--exclude", "*.pkg.*"])
+        let _ = a.show(argv, "")
+    }
+}
+
+priv fn unsupported(a: argghh.app.App, infos: Vec<argghh.srcinfo.Srcinfo>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in infos {
+        let fits = s.list("arch").any({ x => x.value == "any" || a.conf.architectures.contains(x.value) })
+        if !fits { out.push(s.base.clone()) }
+    }
+    out
+}
+
+/// The repository packages of a plan, and what pacman says it would do with them.
+struct FromRepos {
+    targets: Vec<str> = []
+    known: Vec<str> = []
+    upgrade: bool = false
+    answer: Option<argghh.app.Captured> = .None
+    /// The databases as they were before pacman was asked. The approval is only good for these.
+    databases: Vec<Option<argghh.db.Stamp>> = []
+    /// Whether they changed since the packages were chosen, so that the screen can't be complete.
+    is_stale: bool = false
+}
+
+priv fn from_repos(layers: Vec<Vec<argghh.graph.Named>>) -> FromRepos {
+    let f = FromRepos {}
+    for layer in layers {
+        for n in layer {
+            f.known.push("${n.name}-${n.info.version}")
+            if n.info.source != .Sync { continue }
+            if n.info.upgrade { f.upgrade = true } else { f.targets.push(target_of(n)) }
+        }
+    }
+    f
+}
+
+/// Whether makepkg is set to split debug symbols into packages of their own, going by makepkg's own reading of its settings.
+priv fn makes_debug(a: argghh.app.App) -> bool needs { std.sys.Process } {
+    let conf = if a.cfg.text("makepkgconf") == "" { "/etc/makepkg.conf" } else { a.cfg.text("makepkgconf") }
+    let script = "source /usr/share/makepkg/util/config.sh && load_makepkg_config \"$$1\" >/dev/null && printf '%s\\n' \"$${OPTIONS[@]}\""
+    let on = false
+    for word in argghh.app.capture(a.as_user(["bash", "-c", script, "bash", conf], ""), "").stdout.lines() { if word == "debug" { on = true } else if word == "!debug" { on = false } }
+    on
+}
+
+/// Shows the whole plan and asks once. When only pacman has something to do, its own question is the one.
+priv fn approve(mut a: argghh.app.App, job: Job, wanted: FromRepos, r: argghh.db.Repos, installed: Vec<argghh.db.Installed>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>, mut skipped: Option<argghh.ranges.Choice>) -> Option<argghh.approve.Approval> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let built: Vec<str> = []
+    for layer in layers { for n in layer { if n.info.source.is_built() { built.push(n.name.clone()) } } }
+    let has_sync = wanted.targets.len() > 0 || wanted.upgrade
+    let shared: Vec<argghh.menu.Build> = []
+    let from_repos: Vec<argghh.menu.Build> = []
+    for b in job.builds { if !b.is_own { shared.push(b.clone()) } else if b.from_repo { from_repos.push(b.clone()) } }
+    let replaces: Vec<(str, str)> = []
+    if job.install_built {
+        for s in infos {
+            for p in s.as_packages(a.conf.architectures) {
+                if !built.contains(p.name) { continue }
+                for old in argghh.approve.clashes(p, installed, built) { replaces.push((p.name.clone(), old.clone())) }
+            }
+        }
+    }
+    let odd = unsupported(a, infos)
+    let removes_make = job.make_deps.len() > 0 && !job.download_only && a.cfg.text("removemake") != "no"
+    let has_surprise = keys.len() + replaces.len() + odd.len() + a.swaps.len() > 0 || removes_make
+    let is_plain = shared.len() + from_repos.len() == 0 && !(job.builds.len() > 0 && has_sync) && !has_surprise
+    if is_plain { return .Some(argghh.approve.without_plan(a.cfg, a.args)) }
+    let preview = if wanted.answer is .Some(shown) { argghh.approve.preview(a, r, installed, shown, wanted.upgrade, wanted.known) } else { argghh.approve.Preview { asks: has_sync } }
+    if wanted.is_stale { preview.asks = has_sync }
+    let facts = argghh.approve.Facts {
+        preview: move preview,
+        shared: move shared,
+        make_deps: if removes_make { job.make_deps.clone() } else { [] },
+        replaces: replaces.clone(),
+        from_repos: move from_repos,
+        keys: keys.clone(),
+        unsupported: move odd,
+        can_skip: a.args.has("u sysupgrade"),
+        databases: wanted.databases.clone(),
+        known: wanted.known.clone(),
+        debug: if job.install_built && makes_debug(a) { ["${b.base}-debug" for b in job.builds] } else { [] },
+    }
+    argghh.approve.ask(mut a, facts, mut skipped)?
+}
+
+/// Carries out the install, deepest dependencies first. Answers a choice when the user wants to skip packages.
+/// `databases` is what they were before anything was read from them.
+pub fn run(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, installed: Vec<argghh.db.Installed>, foreign: Vec<str>, move layers: Vec<Vec<argghh.graph.Named>>, excluded: Vec<str>, databases: Vec<Option<argghh.db.Stamp>>, mut files: argghh.incoming.Incoming, mut session: argghh.net.Session) -> Option<argghh.ranges.Choice> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if layers.len() == 0 {
+        a.out.line(" there is nothing to do")
+        return .None
+    }
+    let job = Job {
+        download_only: a.args.has("w downloadonly"),
+        rebuild: a.cfg.text("rebuild"),
+        excluded: excluded.clone(),
+        targets: [argghh.dep.parse(argghh.dep.split_repo(t).1).name.clone() for t in a.args.targets],
+    }
+    job.install_built = !job.download_only && !(a.args.is("B build") && !a.args.has("i install"))
+    present(mut a, layers, mut job)
+    // Pacman takes a while to answer, and only the plan matters for that, so ask while the build files arrive.
+    let wanted = from_repos(layers)
+    let is_shown = a.asks_once() && (wanted.targets.len() > 0 || wanted.upgrade) && (a.swaps.len() > 0 || layers.any({ x => x.any({ n => n.info.source.is_built() }) }))
+    wanted.databases = databases.clone()
+    let view = a.clone()
+    let collected: Result<Vec<argghh.menu.Build>, argghh.app.Stop> = .Ok([])
+    scope {
+        let asked = fork { if is_shown { Option.Some(argghh.approve.ask_pacman(view, wanted.targets, wanted.upgrade, excluded)) } else { Option<argghh.app.Captured>.None } }
+        collected = try collect(mut a, layers, mut files, mut session)
+        wanted.answer = asked.join_ok()
+    }
+    wanted.is_stale = argghh.approve.databases(a) != databases
+    job.builds = match move collected {
+        .Ok(builds) => builds,
+        .Err(e) => fail argghh.app.Stop { message: e.message.clone(), code: e.code },
+    }
+    let shared: Vec<argghh.menu.Build> = []
+    for b in job.builds { if !b.is_own { shared.push(b.clone()) } }
+    settle(a, shared)?
+    argghh.hooks.before_install(mut a, job.builds, foreign, layers)?
+    let once = a.asks_once()
+    if !once && a.cfg.on("cleanmenu") { argghh.menu.clean(mut a, shared, foreign)? }
+    if !once && a.cfg.on("diffmenu") {
+        pin(a, mut shared)
+        argghh.menu.diff(mut a, shared, foreign)?
+        check_pins(a, mut job, shared)?
+    }
+    if a.cfg.on("editmenu") { argghh.menu.edit(mut a, job.builds, foreign)? }
+    pin(a, mut job.builds)
+    let infos: Vec<argghh.srcinfo.Srcinfo> = [argghh.srcinfo.read(b.dir)? for b in job.builds]
+    let keys = missing_keys(a, infos)
+    let skipped: Option<argghh.ranges.Choice> = .None
+    let answer = if once { approve(mut a, job, wanted, r, installed, layers, infos, keys, mut skipped)? } else { Option.Some(argghh.approve.without_plan(a.cfg, a.args)) }
+    let .Some(approval) = answer else { return skipped }
+    defer argghh.approve.finish(move approval)
+    carry_out(mut a, mut job, approval, l, installed, foreign, layers, infos, keys)?
+    .None
+}
+
+/// Builds and installs what the user agreed to.
+priv fn carry_out(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, installed: Vec<argghh.db.Installed>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let once = a.asks_once()
+    check_pins(a, mut job, job.builds.clone())?
+    fetch_sources(mut a, job.builds)
+    if argghh.script.handles(mut a, "AURPostDownload") {
+        check_pins(a, mut job, job.builds.clone())?
+        argghh.hooks.after_download(mut a, job.builds, foreign, layers)?
+        review_hooked(mut a, mut job)?
+    }
+    let remove_make = if once { job.make_deps.len() > 0 && !job.download_only && a.cfg.text("removemake") != "no" } else { wants_make_removed(mut a, job) }
+    if !once {
+        let odd = unsupported(a, infos)
+        if odd.len() > 0 {
+            a.out.warn("The following packages are not compatible with your architecture: ${std.text.join(odd, "  ")}")
+            if !a.out.confirm("Try to build them anyway?", true, a.cfg.noconfirm) { fail argghh.app.stop("aborting due to user") }
+        }
+    }
+    if keys.len() > 0 && (once || confirm_keys(mut a, keys)) { import_keys(mut a, keys)? }
+    let carried: Vec<argghh.graph.Named> = []
+    let problem: Option<argghh.app.Stop> = .None
+    for i in 0..layers.len() {
+        let at = layers.len() - 1 - i
+        let last = at == 0
+        let layer: Vec<argghh.graph.Named> = []
+        for n in carried { if !job.done.contains(n.name) { layer.push(n.clone()) } }
+        layer.append_cloned(layers[at])
+        carried = []
+        let done: Result<(), argghh.app.Stop> = try install_layer(mut a, mut job, approval, l, layer, last)
+        if done is .Err(e) {
+            if last || job.is_over {
+                problem = .Some(argghh.app.Stop { message: e.message.clone(), code: e.code })
+                break
+            } else {
+                a.out.warn("Failed to install layer, rolling up to next layer. error: ${e.message}")
+                carried = move layer
+            }
+        }
+    }
+    if !job.download_only { track(mut a, job, infos)? }
+    if remove_make { remove_make_deps(mut a, job, installed)? }
+    if problem is .Some(e) { fail argghh.app.Stop { message: e.message.clone(), code: e.code } }
+    if a.cfg.on("cleanAfter") && job.builds.len() > 0 { clean_after(mut a, job.builds) }
+    if !job.download_only { argghh.hooks.after_install(mut a, layers)? }
+    if job.failed.len() > 0 {
+        let lines: Vec<str> = ["Failed to install the following packages. Manual intervention is required:"]
+        for f in job.failed { lines.push("${f.0} - ${f.1}") }
+        fail argghh.app.stop(std.text.join(lines, "\n"))
+    }
+}
+
+priv fn install_layer(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, layer: Vec<argghh.graph.Named>, last: bool) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    install_sync(mut a, mut job, approval, layer)?
+    install_built(mut a, mut job, approval, l, layer, last)?
+}
+
+/// The packages to remove with `tools`: those and what only they need, as far as they weren't there `before`.
+/// Pacman's own `-Rs` would also take a dependency that was there before and that nobody was told about.
+pub fn only_for(tools: Vec<str>, before: Vec<str>, now: Vec<argghh.db.Installed>) -> Vec<str> {
+    let gone: Vec<str> = [t.clone() for t in tools if !before.contains(t)]
+    let new: Vec<argghh.db.Installed> = [p.clone() for p in now if !p.explicit && !before.contains(p.name)]
+    let grew = true
+    while grew {
+        grew = false
+        for p in new {
+            if gone.contains(p.name) { continue }
+            let users: Vec<str> = [q.name.clone() for q in now if q.depends.any({ d => meets(p, argghh.dep.parse(d)) })]
+            if users.len() == 0 || users.any({ u => !gone.contains(u) }) { continue }
+            gone.push(p.name.clone())
+            grew = true
+        }
+    }
+    gone
+}
+
+priv fn meets(p: argghh.db.Installed, dep: argghh.dep.Dep) -> bool { dep.names(p.name, p.version) || p.provides.any({ given => dep.provided_by(given) }) }
+
+/// Removes the packages that were only needed to build, as far as this run installed them.
+priv fn remove_make_deps(mut a: argghh.app.App, job: Job, before: Vec<argghh.db.Installed>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let args = a.args.globals()
+    let tools: Vec<str> = [name.clone() for name in job.make_deps if job.done.contains(name)]
+    if tools.len() == 0 { return }
+    args.targets = only_for(tools, [p.name.clone() for p in before], a.open_local()?.all())
+    if args.targets.len() == 0 { return }
+    for word in ["R", "u"] { args.add(word, "") catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    if a.pacman(args, true) != 0 { a.out.error("could not remove make dependencies: ${std.text.join(args.targets, " ")}") }
+}
+
+priv fn track(mut a: argghh.app.App, job: Job, infos: Vec<argghh.srcinfo.Srcinfo>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let store = argghh.vcs.load(a.vcs_path())?
+    for s in infos {
+        for p in s.packages {
+            if job.done.contains(p.name) { store.update(mut a, p.name, s.list("source")) }
+        }
+    }
+}

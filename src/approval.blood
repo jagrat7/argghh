@@ -1,0 +1,75 @@
+/// Proof that the user agreed to an install. The steps that change the system can't be called without one.
+namespace argghh.approve
+
+@derive(Copy, Eq)
+priv enum Basis {
+    /// The user said yes to a plan on the screen.
+    Shown
+    /// `--noconfirm`: the user agreed beforehand to whatever the defaults are.
+    Flag
+    /// Nobody agreed to anything yet, so pacman has to ask.
+    Pacman
+}
+
+/// Only the approval screen and `without_plan` make one, and it can't be copied or kept: whoever has it must hand
+/// it to `finish`, so it is good for one install.
+pub linear struct Approval {
+    priv basis: Basis
+    priv asks: bool
+    priv removals: Vec<str>
+    priv databases: Vec<Option<argghh.db.Stamp>>
+    priv planned: Vec<str>
+}
+
+/// For installs that show no plan. pacman asks, unless the user turned that off with `--noconfirm` or yay's `doubleconfirm`.
+pub fn without_plan(cfg: argghh.config.Config, args: argghh.args.Args) -> Approval {
+    let menus_were_enough = cfg.text("review") == "menus" && !cfg.on("doubleconfirm") && (args.has("u sysupgrade") || args.is("Y yay argh"))
+    Approval { basis: if cfg.noconfirm || menus_were_enough { .Flag } else { .Pacman }, asks: true, removals: [], databases: [], planned: [] }
+}
+
+/// For the approval screen: the user said yes to a plan made from `databases`, which removes `removals`. `asks` is set when
+/// the plan itself said that pacman would ask. `planned` has every package on the screen, as `name-version`.
+priv fn agreed(asks: bool, removals: Vec<str>, databases: Vec<Option<argghh.db.Stamp>>, planned: Vec<str>) -> Approval {
+    Approval { basis: .Shown, asks, removals: removals.clone(), databases: databases.clone(), planned: planned.clone() }
+}
+
+pub fn finish(move p: Approval) { let Approval { basis: _, asks: _, removals: _, databases: _, planned: _ } = move p }
+
+/// Identifies the databases as they are now: those of the repositories, and the installed packages.
+pub fn databases(a: argghh.app.App) -> Vec<Option<argghh.db.Stamp>> needs { std.sys.Fs } {
+    let out: Vec<Option<argghh.db.Stamp>> = []
+    for r in a.conf.repos {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${a.conf.db_path}sync/${r.name}.db"))
+        out.push(if st is .Some(s) { .Some(argghh.db.Stamp.of(s)) } else { .None })
+    }
+    let local: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${a.conf.db_path}local"))
+    out.push(if local is .Some(s) { .Some(argghh.db.Stamp.of(s)) } else { .None })
+    out
+}
+
+/// Whether the databases are not the ones the user saw the plan for.
+pub fn Approval.is_stale(p: Approval, now: Vec<Option<argghh.db.Stamp>>) -> bool { p.basis == .Shown && p.databases != now }
+
+/// Whether pacman may install repository packages without asking.
+pub fn Approval.covers_repos(p: Approval, now: Vec<Option<argghh.db.Stamp>>) -> bool { p.basis == .Flag || (p.basis == .Shown && !p.asks && !p.is_stale(now)) }
+
+/// Whether a plan that was made again, because the databases changed, still has nothing in it that the user didn't agree to.
+/// An empty plan is only right when no package was `named`: an earlier step can have done all upgrades there were.
+pub fn Approval.covers_again(p: Approval, again: Preview, named: bool) -> bool { p.basis == .Shown && !p.asks && !again.asks && (again.all.len() > 0 || !named) && again.all.all({ x => p.planned.contains(x) }) }
+
+/// Whether the user was told what will be removed, so that anything else has to be asked about.
+pub fn Approval.names_removals(p: Approval) -> bool { p.basis == .Shown }
+
+/// The removals among `needed`, as new and old package, that the user has not agreed to.
+pub fn Approval.surprises(p: Approval, needed: Vec<(str, str)>) -> Vec<(str, str)> {
+    if p.basis != .Shown { return [] }
+    let out: Vec<(str, str)> = []
+    for x in needed { if !p.removals.contains(x.1) { out.push((x.0.clone(), x.1.clone())) } }
+    out
+}
+
+/// Whether pacman may install finished archives that push out `needed` without asking.
+pub fn Approval.covers_built(p: Approval, needed: Vec<(str, str)>) -> bool { p.basis == .Flag || (p.basis == .Shown && p.surprises(needed).len() == 0) }
+
+/// Whether pacman may also be told to remove what is in the way. Only for removals that were on the screen.
+pub fn Approval.may_replace(p: Approval, needed: Vec<(str, str)>) -> bool { p.basis == .Shown && needed.len() > 0 && p.surprises(needed).len() == 0 }

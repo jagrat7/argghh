@@ -18,6 +18,7 @@
 -- Options: yay.opt
 
 ---@class yay.opt
+---@field review "once"|"menus" One question per install, or yay's menus.
 ---@field aururl string Base AUR URL
 ---@field aurrpcurl string AUR RPC endpoint URL; empty uses default endpoint.
 ---@field build_dir string Build/cache directory for AUR packages.

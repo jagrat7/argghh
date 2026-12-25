@@ -1,0 +1,143 @@
+/// Command lines, plain words and pacman's flags alike.
+namespace argghh.commands
+
+/// What every word means, written down apart from the program: the words, pacman's flags, and whether names follow.
+const MEANINGS: str = r#"install add i get=-S=names
+remove uninstall rm delete del erase=-Rs=names
+purge=-Rns=names
+update upgrade up=-Syu=
+outdated updates=-Qu=
+search find=-Ss=names
+info show view details=-Si=names
+list ls installed=-Q=
+files contents=-Ql=names
+owner owns=-Qo=names
+autoremove prune orphans=-Yc=
+clean cleanup autoclean=-Sc=
+build make=-Bi=names
+source src pkgbuild=-G=names
+news=-Pw=
+stats statistics=-Ps=
+config settings=-Pg="#
+
+/// Options as they can be typed, and what they come down to.
+const OPTIONS: str = r#"--yes=--noconfirm
+-y=--noconfirm
+--noconfirm=--noconfirm
+--aur=--aur
+--repo=--repo
+--ignore linux,mesa=--ignore linux --ignore mesa
+--color=never=--color never
+--mflags -Wl,--as-needed=--mflags=-Wl,--as-needed
+--dbpath /install=--dbpath /install
+--needed=--needed"#
+
+priv fn some_name(mut random: std.Tape) -> str {
+    let pool: [str; 7] = ["firefox", "git", "install", "search", "gtk+-2.0", "help", "R"]
+    if random.pick(4) == 0 { "p${random.pick(100)}" } else { pool[random.pick(7)].clone() }
+}
+
+/// Everything a parsed line decides: the operation and its flags, the targets, and the settings it changes.
+priv fn outcome(line: Vec<str>) -> (Vec<str>, Vec<str>, str) fails { argghh.args.Failure } {
+    let a = argghh.args.parse(line)?
+    let c = argghh.config.Config.defaults()
+    c.take_options(mut a)
+    let flags = a.for_pacman()
+    flags.sort()
+    (flags, a.targets.clone(), "${c.to_json()} ${c.noconfirm} ${c.mode.has_aur()} ${c.mode.has_repo()}")
+}
+
+test "every word does what its flags do, with options anywhere" (seed: u64, mut random: std.Tape) {
+    let row = MEANINGS.lines()[random.pick(MEANINGS.lines().len())].split("=")
+    let words = row[0].split(" ")
+    let word = words[random.pick(words.len())].clone()
+    let targets: Vec<str> = if row[2] == "" { [] } else { [some_name(mut random) for _i in 0..random.pick(3) + 1] }
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let plain: Vec<str> = [row[1].clone()]
+    for _ in 0..random.pick(4) {
+        let option = OPTIONS.lines()[random.pick(OPTIONS.lines().len())].clone()
+        let cut = option.rfind(if option.contains("--mflags") { "=--mflags" } else if option.starts_with("--color") { "=--color" } else { "=" })?
+        let typed = option[..cut].clone().split(" ")
+        if random.bool() { before.append_cloned(typed) } else { after.append_cloned(typed) }
+        plain.append_cloned(option[cut + 1..].clone().split(" "))
+    }
+    let ours = before.clone()
+    ours.push(word)
+    // Options may stand between the names too.
+    let split = random.pick(targets.len() + 1)
+    for i in 0..split { ours.push(targets[i].clone()) }
+    ours.append_cloned(after)
+    for i in split..targets.len() { ours.push(targets[i].clone()) }
+    plain.push("--")
+    plain.append_cloned(targets)
+    assert outcome(ours)? == outcome(plain)?
+}
+
+test "a word that needs a name says so, and one that takes none refuses it" (seed: u64, mut random: std.Tape) {
+    for line in MEANINGS.lines() {
+        let row = line.split("=")
+        for word in row[0].split(" ") {
+            let alone: Option<argghh.args.Args> = try argghh.args.parse([word.clone()])
+            assert alone.is_some() == (row[2] == "")
+            let page = if find(word) is .Some(c) { argghh.help.page("", c.name()) ?? "" } else { "" }
+            assert page.contains("Same as: argh ${row[1]}\n")
+        }
+    }
+    for word in ["update", "upgrade", "up"] {
+        let named: Option<argghh.args.Args> = try argghh.args.parse([word.clone(), some_name(mut random)])
+        assert !named.is_some()
+    }
+}
+
+test "words are only commands where a command can be" (seed: u64, mut random: std.Tape) {
+    let word = some_name(mut random)
+    let name = some_name(mut random)
+    // After a flag of pacman's, and after `--`, every word is a name.
+    for flags in ["-S", "-Rns", "-Q", "-Y"] {
+        let a = argghh.args.parse([flags.clone(), word.clone(), name.clone()])?
+        assert a.targets == [word.clone(), name.clone()] && "-${a.op}" == flags[..2]
+    }
+    let quoted = argghh.args.parse(["--", word.clone(), name.clone()])?
+    assert quoted.op == "Y" && quoted.targets == [word.clone(), name.clone()]
+    // Anything that isn't a command is searched for.
+    let other = "x${random.ascii(6).replace(" ", "").replace("-", "")}"
+    let searched = argghh.args.parse([other.clone(), word])?
+    assert searched.op == "Y" && searched.targets[0] == other
+}
+
+test "a command takes no operation of pacman's, and no unknown option" (seed: u64, mut random: std.Tape) {
+    let extra = ["-S", "-Syu", "-u", "--remove", "--sync", "-R", "--nonsense", "-x", "--ignore"][random.pick(9)].clone()
+    for word in ["install", "uninstall", "search", "info"] {
+        let ok: Option<argghh.args.Args> = try argghh.args.parse([word.clone(), "git"])
+        let bad: Option<argghh.args.Args> = try argghh.args.parse([word.clone(), "git", extra.clone()])
+        assert ok.is_some() && !bad.is_some()
+    }
+}
+
+test "what reaches pacman means the same when it is read again" (seed: u64, mut random: std.Tape) {
+    let pool = "-y -u --ignore=a,b --needed -dd --overwrite=* --asdeps -b=/db --root=/mnt --print-format=%n,%v -w --arch=x86_64 --cachedir=/c".split(" ")
+    let line: Vec<str> = [["-S", "-U", "-R", "-Q", "-D", "-T", "-F"][random.pick(7)].clone()]
+    for _ in 0..random.pick(6) {
+        let option = pool[random.pick(pool.len())].clone()
+        if option.starts_with("--") { line.push(option) } else { line.append_move(option.split("=")) }
+    }
+    line.push("--")
+    for _ in 0..random.pick(3) { line.push(["-odd", "git", "--", "a,b"][random.pick(4)].clone()) }
+    let first = argghh.args.parse(line)?
+    let again = first.for_pacman()
+    again.push("--")
+    again.append_cloned(first.targets)
+    let second = argghh.args.parse(again)?
+    assert second.op == first.op && second.targets == first.targets && second.for_pacman() == first.for_pacman()
+}
+
+test "yes without a command means yes, and next to pacman's flags it means refresh" (seed: u64, mut random: std.Tape) {
+    let name = "x${random.pick(100)}"
+    for line in ["-y", "--yes", "-y $name", "--yes $name", "--aur -y $name", "-S --yes $name"] {
+        let a = argghh.args.parse(line.split(" "))?
+        assert a.has("noconfirm") && !a.twice("y")
+    }
+    let refresh = argghh.args.parse(["-S", "-y", name])?
+    assert refresh.has("y") && !refresh.has("noconfirm")
+}

@@ -1,0 +1,366 @@
+/// Smaller commands: completion lists, cleaning, `-G`, `-Sl` and votes.
+namespace argghh.extras
+
+/// Every package name in the AUR.
+priv fn aur_names(a: argghh.app.App) -> Vec<str> needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let url = "${a.cfg.text("aururl")}/packages.gz"
+    let reply = argghh.net.fetch_all([argghh.net.Request { url }], argghh.aur.AGENT, a.client().proxy)
+    if argghh.net.failed(reply[0]) { fail argghh.app.stop(reply[0].problem()) }
+    let body = reply[0].body.view_of()
+    if body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b {
+        let text = std.compress.gzip.decompress(body, 1_073_741_824) catch { _ => fail argghh.app.stop("the AUR package list is damaged") }
+        return argghh.db.lines_of(text)
+    }
+    argghh.db.lines_of(body)
+}
+
+priv fn completion_path(a: argghh.app.App) -> str { std.path.join(a.cache, "completion.cache") }
+
+pub fn completion_is_stale(a: argghh.app.App) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(completion_path(a)) catch { std.sys.IoError { .. } => return true }
+    let days = a.cfg.number("completionrefreshtime")
+    st.len == 0 || (days != -1 && a.now - st.modified.ns / 1_000_000_000 >= days * 86_400)
+}
+
+pub fn update_completion(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let names = aur_names(a)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..names.len() {
+        if names[i].starts_with("#") { continue }
+        out.push_str(names[i])
+        out.push_str("\tAUR\n")
+    }
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    for repo in 0..r.names.len() {
+        for at in 0..r.size(repo) {
+            out.push_bytes(r.bytes(argghh.db.Ref { repo, at }, argghh.db.NAME))
+            out.push_byte('\t')
+            out.push_str(r.names[repo])
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Fs.write_atomic(completion_path(a), out) catch { std.sys.IoError { .. } => fail argghh.app.stop("could not write the completion cache") }
+}
+
+pub fn completion(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if a.args.twice("c complete") || completion_is_stale(a) { update_completion(mut a)? }
+    std.sys.Fs.read_into(completion_path(a), mut a.out.buffer) catch { std.sys.IoError { .. } => fail argghh.app.stop("could not read the completion cache") }
+}
+
+/// Dependencies nothing explicit needs any more. `strict` ignores optional dependencies.
+pub fn hanging(installed: Vec<argghh.db.Installed>, strict: bool) -> Vec<str> {
+    let slot: Map<str, u64> = Map.new()
+    let providers: Map<str, Vec<u64>> = Map.new()
+    for i in 0..installed.len() {
+        slot.insert(installed[i].name.clone(), i)
+        for given in installed[i].provides {
+            let name = argghh.dep.parse(given).name.clone()
+            let list = providers.get_cloned(name) ?? []
+            list.push(i)
+            providers.insert(name, move list)
+        }
+    }
+    let keep = Vec.filled<bool>(installed.len(), false)
+    let stack: Vec<u64> = []
+    for i in 0..installed.len() {
+        if installed[i].explicit {
+            keep[i] = true
+            stack.push(i)
+        }
+    }
+    while (try stack.pop()).ok() is .Some(i) {
+        let needs = installed[i].depends.clone()
+        if !strict { for o in installed[i].opt_depends { needs.push(o.split(":")[0].clone()) } }
+        for text in needs {
+            let dep = argghh.dep.parse(text)
+            let same_name = providers.get_cloned(dep.name) ?? []
+            if slot.lookup(dep.name) is .Some(j) { same_name.push(j) }
+            // A version that isn't good enough only counts when there is no better one.
+            let fitting = same_name.filter({ j => dep.names(installed[j].name, installed[j].version) || installed[j].provides.any({ given => dep.provided_by(given) }) })
+            for j in if fitting.len() > 0 { fitting } else { same_name } {
+                if !keep[j] {
+                    keep[j] = true
+                    stack.push(j)
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..installed.len() { if !keep[i] { out.push(installed[i].name.clone()) } }
+    out
+}
+
+/// `-Yc`: removes packages that were only installed as dependencies.
+pub fn remove_hanging(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let installed = a.open_local()?.all()
+    for p in installed { if !p.is_read { fail argghh.app.stop("the entry of ${p.name} in the package database could not be read, so it is not known what it needs") } }
+    let names = hanging(installed, a.args.twice("c"))
+    if names.len() == 0 { return 0 }
+    let args = a.args.globals()
+    for word in ["R", "s", "u"] { args.add(word, "") catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    args.targets = names
+    a.pacman(args, a.cfg.noconfirm)
+}
+
+/// Empties pacman's cache. Once approved, pacman's own questions are answered with yes.
+priv fn clean_pacman(mut a: argghh.app.App, approved: bool, all: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let args = a.args.clone()
+    let types_password = a.cfg.text("sudobin") != "sudo" || argghh.app.words(a.cfg.text("sudoflags")).any({ w => w == "--stdin" || (w.starts_with("-") && !w.starts_with("--") && w.contains("S")) })
+    if approved && all && types_password { return a.pacman(args, false) }
+    if !approved || !all { return a.pacman(args, approved || a.cfg.noconfirm) }
+    a.wait_for_lock()
+    let argv: Vec<str> = ["sh", "-c", "yes 2>/dev/null | \"$$@\" >/dev/null", "sh"]
+    argv.append_move(a.pacman_argv(args, false))
+    let code = a.show(argv, "")
+    if code == 0 { a.out.line("removed everything from pacman's cache") }
+    code
+}
+
+/// `-Sc`: pacman's own cache first, then the AUR build folders.
+pub fn clean(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let all = a.args.twice("c clean")
+    let root = a.cfg.text("buildDir")
+    let once = a.asks_once()
+    let folders: Vec<str> = []
+    if a.cfg.mode.has_aur() {
+        for e in std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] } {
+            if e.kind == .Dir && !e.name.starts_with(".") { folders.push(e.name.clone()) }
+        }
+    }
+    if once && !a.cfg.noconfirm {
+        let what: Vec<str> = []
+        let keeps_installed = a.conf.clean_method.contains("KeepInstalled") && a.conf.clean_method.len() == 1
+        let which = if keeps_installed { " of packages that are not installed" } else { "" }
+        if a.cfg.mode.has_repo() { what.push(if all { "ALL packages in pacman's cache, databases of repositories you no longer use" } else { "pacman's cached files$which" }) }
+        if a.cfg.mode.has_aur() { what.push(if all { "ALL ${folders.len()} AUR build folders" } else { "AUR build folders$which" }) }
+        if !a.out.confirm("Remove ${std.text.join(what, " and ")}?", !all, false) { return 0 }
+    }
+    if a.cfg.mode.has_repo() {
+        if !a.conf.cache_dirs.any({ d => std.sys.Fs.exists(d) ?? false }) {
+            a.out.line("No valid pacman cache directories found. Skipping cache clean.")
+            return 0
+        }
+        let code = clean_pacman(mut a, once && !a.cfg.noconfirm, all)
+        if code != 0 { return code }
+    }
+    if !a.cfg.mode.has_aur() { return 0 }
+    a.out.line("\nBuild directory: $root")
+    let question = if all { "Do you want to remove ALL AUR packages from cache?" } else { "Do you want to remove all other AUR packages from cache?" }
+    if once || a.out.confirm(question, true, a.cfg.noconfirm) {
+        a.out.line("removing AUR packages from cache...")
+        let kept: Vec<str> = if all { [] } else { kept_bases(mut a, folders)? }
+        for name in folders {
+            if kept.contains(name) { continue }
+            let dir = std.path.join(root, name)
+            std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => a.out.warn("Unable to remove $dir") }
+        }
+    }
+    if all || !(once || a.out.confirm("Do you want to remove ALL untracked AUR files?", true, a.cfg.noconfirm)) { return 0 }
+    a.out.line("removing untracked AUR files from cache...")
+    for name in folders {
+        let dir = std.path.join(root, name)
+        if !(std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) { continue }
+        let argv = a.git_argv(dir, ["clean", "-fx"])
+        if a.show(argv, "") != 0 { a.out.warn("Unable to clean: $dir") }
+    }
+    0
+}
+
+/// Build folders that pacman's `CleanMethod` says to keep.
+priv fn kept_bases(mut a: argghh.app.App, folders: Vec<str>) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let kept: Vec<str> = []
+    if a.conf.clean_method.contains("KeepInstalled") {
+        let r = a.open_repos()
+        defer argghh.db.close(move r)
+        let l = a.open_local()?
+        for name in argghh.db.foreign(l, r) {
+            if l.get(name) is .Some(p) { kept.push(if p.base == "" { p.name.clone() } else { p.base.clone() }) }
+        }
+    }
+    if a.conf.clean_method.contains("KeepCurrent") {
+        let found = a.client().info(folders) catch { argghh.aur.Failed { reason } => fail argghh.app.stop(reason) }
+        for p in found { kept.push(p.base.clone()) }
+    }
+    kept
+}
+
+/// The name Arch's GitLab uses for a package.
+priv fn gitlab_name(name: str) -> str {
+    if name == "tree" { return "unix-tree" }
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let letter = (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z')
+        let digit = b[i] >= '0' && b[i] <= '9'
+        if b[i] == '+' {
+            let after = i + 1 < b.len() && ((b[i + 1] >= 'a' && b[i + 1] <= 'z') || (b[i + 1] >= 'A' && b[i + 1] <= 'Z'))
+            let before = i > 0 && b[i - 1] != '+' && b[i - 1] != '-' && b[i - 1] != '_' && b[i - 1] != '.'
+            out.push_str(if before && after { "-" } else { "plus" })
+        } else if letter || digit || b[i] == '_' || b[i] == '-' || b[i] == '.' {
+            out.push_byte(b[i])
+        } else {
+            out.push_byte('-')
+        }
+    }
+    let text = std.text.from_utf8_lossy(out)
+    while text.contains("__") || text.contains("--") || text.contains("_-") || text.contains("-_") {
+        text = text.replace("__", "-").replace("--", "-").replace("_-", "-").replace("-_", "-")
+    }
+    text
+}
+
+const PACKAGING: str = "https://gitlab.archlinux.org/archlinux/packaging/packages"
+
+struct Origin {
+    target: str
+    name: str
+    from_aur: bool
+}
+
+/// Where the build files of each target live. Targets nobody has are left out.
+priv fn locate(mut a: argghh.app.App, mut session: argghh.net.Session) -> Vec<Origin> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } {
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    let out: Vec<Origin> = []
+    let asked: Vec<(str, str)> = []
+    for t in a.args.targets {
+        let parts = argghh.dep.split_repo(t)
+        if parts.0 != "aur" && a.cfg.mode.has_repo() {
+            let found: Option<argghh.db.Ref> = if parts.0 == "" { r.find(parts.1) } else if r.named(parts.0) is .Some(i) { r.find_in(i, parts.1) } else { .None }
+            if found is .Some(p) {
+                let base = r.text(p, argghh.db.BASE)
+                out.push(Origin { target: t.clone(), name: if base == "" { parts.1.clone() } else { base }, from_aur: false })
+                continue
+            }
+            if parts.0 != "" { continue }
+        }
+        if a.cfg.mode.has_aur() { asked.push((t.clone(), parts.1.clone())) }
+    }
+    let known = a.client().info_over(mut session, [x.1.clone() for x in asked], { _ => true }) catch {
+        argghh.aur.Failed { reason } => {
+            a.out.warn(reason)
+            []
+        }
+    }
+    for x in asked {
+        for p in known { if p.name == x.1 { out.push(Origin { target: x.0.clone(), name: p.base.clone(), from_aur: true }) } }
+    }
+    out
+}
+
+priv fn report_missing(mut a: argghh.app.App, found: Vec<str>) -> u8 {
+    let missing: Vec<str> = []
+    for t in a.args.targets { if !found.contains(t) { missing.push(t.clone()) } }
+    if missing.len() == 0 { return 0 }
+    a.out.warn("Unable to find the following packages: ${std.text.join(missing, ", ")}")
+    1
+}
+
+/// `-G`: clones build files into the current folder. `-Gp` prints the PKGBUILDs instead.
+pub fn get(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let session = a.client().connect()
+    let origins = locate(mut a, mut session)
+    let site = a.cfg.text("aururl")
+    let found: Vec<str> = []
+    if a.args.has("p print") {
+        let requests: Vec<argghh.net.Request> = [
+            argghh.net.Request {
+                url: if o.from_aur { "$site/cgit/aur.git/plain/PKGBUILD?h=${argghh.net.encode(o.name)}" } else { "$PACKAGING/${gitlab_name(o.name)}/-/raw/main/PKGBUILD" },
+            } for o in origins
+        ]
+        if requests.len() == 0 { return report_missing(mut a, found) }
+        let replies = session.fetch(requests, { _ => true })
+        for i in 0..origins.len() {
+            if !argghh.net.failed(replies[i]) && std.text.from_utf8_lossy(replies[i].body).trim_start().starts_with("<!DOCTYPE") {
+                a.out.error("${origins[i].target}: the server answered with a web page instead of a PKGBUILD")
+                continue
+            }
+            if argghh.net.failed(replies[i]) {
+                a.out.error("${origins[i].target}: ${replies[i].problem()}")
+                continue
+            }
+            a.out.text("\n\n# ${origins[i].target}\n\n")
+            a.out.buffer.push_bytes(replies[i].body)
+            found.push(origins[i].target.clone())
+        }
+        return report_missing(mut a, found)
+    }
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail argghh.app.stop("the current folder could not be read") }
+    let force = a.args.has("f force")
+    let view = a.clone()
+    let answers = std.tasks.par_map_dynamic(origins, 1, { o =>
+        let url = if o.from_aur { "$site/${o.name}.git" } else { "$PACKAGING/${gitlab_name(o.name)}.git" }
+        let extra: Vec<str> = if o.from_aur { [] } else { ["--single-branch"] }
+        try { argghh.fetch.repository(view, url, argghh.names.PkgName.check(o.name)?, here, force, extra)? }
+    })
+    for i in 0..origins.len() {
+        let shown = a.out.cyan(origins[i].name)
+        match answers[i] {
+            .Ok(_) => {
+                found.push(origins[i].target.clone())
+                a.out.operation("(${found.len()}/${a.args.targets.len()}) Downloaded PKGBUILD${if origins[i].from_aur { "" } else { " from ABS" }}: $shown")
+            },
+            .Err(e) => a.out.error(e.message),
+        }
+    }
+    report_missing(mut a, found)
+}
+
+/// `-Sl`: lists the AUR, the repositories, or both.
+pub fn list(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let named = a.args.targets.contains("aur")
+    let only_named = named && a.args.targets.len() == 1
+    if a.cfg.mode.has_aur() && (named || a.args.targets.len() == 0) {
+        a.args.targets.retain({ t => t != "aur" })
+        let l = a.open_local()?
+        let quiet = a.args.has("q quiet")
+        for name in aur_names(a)? {
+            if name.starts_with("#") { continue }
+            if quiet {
+                a.out.line(name)
+                continue
+            }
+            let line = "${a.out.magenta("aur")} ${a.out.bold(name)} ${a.out.bold(a.out.green("unknown-version"))}"
+            if l.has(name) { line.push(a.out.bold(a.out.blue(" [Installed]"))) }
+            a.out.line(line)
+        }
+    }
+    if only_named || !a.cfg.mode.has_repo() || argghh.query.repos(mut a) { return 0 }
+    a.become_pacman()
+}
+
+/// The session cookie from a login reply's headers.
+priv fn session_cookie(reply: argghh.net.Reply) -> Option<str> {
+    for line in argghh.db.lines_of(reply.body) {
+        if !std.text.ascii_lower_str(line).starts_with("set-cookie: aursid=") { continue }
+        return .Some(line[12..].clone().split(";")[0].clone())
+    }
+    .None
+}
+
+/// `-Wv` and `-Wu`: votes for AUR packages with the account in `AUR_USERNAME` and `AUR_PASSWORD`.
+pub fn vote(mut a: argghh.app.App, up: bool) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let client = a.client()
+    let session = client.connect()
+    let found = client.info_over(mut session, a.args.targets, { _ => true }) catch { argghh.aur.Failed { reason } => fail argghh.app.stop(reason) }
+    if found.len() == 0 {
+        a.out.line(" there is nothing to do")
+        return
+    }
+    let user = std.sys.Env.var("AUR_USERNAME") ?? ""
+    let password = std.sys.Env.var("AUR_PASSWORD") ?? ""
+    if user == "" || password == "" {
+        fail argghh.app.stop("no credentials: please set AUR_USERNAME and AUR_PASSWORD environment variables for voting")
+    }
+    let site = a.cfg.text("aururl")
+    let form = "user=${argghh.net.encode(user)}&passwd=${argghh.net.encode(password)}&next=%2F&referer=${argghh.net.encode("$site/")}"
+    let login = session.fetch([argghh.net.Request { url: "$site/login", form }], { _ => true })
+    let .Some(cookie) = session_cookie(login[0]) else { fail argghh.app.stop("could not log in to the AUR") }
+    let action = if up { "vote" } else { "unvote" }
+    for p in found {
+        let request = argghh.net.Request { url: "$site/pkgbase/${argghh.net.encode(p.base)}/$action", form: "do_${if up { "Vote" } else { "UnVote" }}=1", cookie: cookie.clone() }
+        let reply = session.fetch([request], { _ => true })
+        if reply[0].status != 303 { fail argghh.app.stop("Unable to handle package vote for: ${p.name}. err: ${reply[0].problem()}") }
+    }
+}

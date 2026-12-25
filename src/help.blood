@@ -1,0 +1,174 @@
+/// The help pages.
+namespace argghh.help
+
+const FLAGS: str = r#"Usage:
+    argh
+    argh <operation> [...]
+    argh <package(s)>
+
+operations:
+    argh {-h --help}
+    argh {-V --version}
+    argh {-D --database}    <options> <package(s)>
+    argh {-F --files}       [options] [package(s)]
+    argh {-Q --query}       [options] [package(s)]
+    argh {-R --remove}      [options] <package(s)>
+    argh {-S --sync}        [options] [package(s)]
+    argh {-T --deptest}     [options] [package(s)]
+    argh {-U --upgrade}     [options] <file(s)>
+
+New operations:
+    argh {-B --build}       [options] [dir]
+    argh {-G --getpkgbuild} [options] [package(s)]
+    argh {-P --show}        [options]
+    argh {-W --web}         [options] [package(s)]
+    argh {-Y --argh}        [options] [package(s)]
+
+use 'argh {-h --help}' with an operation for available options
+
+If no operation is specified 'argh -Syu' will be performed
+If no operation is specified and targets are provided, -Y will be assumed
+
+New options:
+    -N --repo             Assume targets are from the repositories
+    -a --aur              Assume targets are from the AUR
+
+Permanent configuration options:
+    --save                Causes the following options to be saved back to the
+                          config file when used
+
+    --aururl <url>        Set an alternative AUR URL
+    --aurrpcurl <url>     Set an alternative URL for the AUR /rpc endpoint
+    --builddir <dir>      Directory used to download and run PKGBUILDS
+    --editor <file>       Editor to use when editing PKGBUILDs
+    --editorflags <flags> Pass arguments to editor
+    --makepkg <file>      makepkg command to use
+    --mflags <flags>      Pass arguments to makepkg
+    --pacman <file>       pacman command to use
+    --git <file>          git command to use
+    --gitflags <flags>    Pass arguments to git
+    --gpg <file>          gpg command to use
+    --gpgflags <flags>    Pass arguments to gpg
+    --config <file>       pacman.conf file to use
+    --makepkgconf <file>  makepkg.conf file to use
+    --nomakepkgconf       Use the default makepkg.conf
+
+    --requestsplitn <n>   Max amount of packages to query per AUR request
+    --completioninterval <n>
+                          Time in days to refresh completion cache
+    --sortby <field>      Sort AUR results by a specific field during search
+    --searchby <field>    Search for packages using a specified field
+    --answerclean <a>     Set a predetermined answer for the clean build menu
+    --answerdiff <a>      Set a predetermined answer for the diff menu
+    --answeredit <a>      Set a predetermined answer for the edit pkgbuild menu
+    --answerupgrade <a>   Set a predetermined answer for the upgrade menu
+    --noanswerclean       Unset the answer for the clean build menu
+    --noanswerdiff        Unset the answer for the edit diff menu
+    --noansweredit        Unset the answer for the edit pkgbuild menu
+    --noanswerupgrade     Unset the answer for the upgrade menu
+    --cleanmenu           Give the option to clean build PKGBUILDS
+    --diffmenu            Give the option to show diffs for build files
+    --editmenu            Give the option to edit/view PKGBUILDS
+    --askremovemake       Ask to remove makedepends after install
+    --askyesremovemake    Ask to remove makedepends after install("Y" as default)
+    --removemake          Remove makedepends after install
+    --noremovemake        Don't remove makedepends after install
+
+    --cleanafter          Remove package sources after successful install
+    --keepsrc             Keep pkg/ and src/ after building packages
+    --bottomup            Shows AUR's packages first and then repository's
+    --topdown             Shows repository's packages first and then AUR's
+    --singlelineresults   List each search result on its own line
+    --doublelineresults   List each search result on two lines, like pacman
+
+    --devel               Check development packages during sysupgrade
+    --rebuild             Always build target packages
+    --rebuildall          Always build all AUR packages
+    --norebuild           Skip package build if in cache and up to date
+    --rebuildtree         Always build all AUR packages even if installed
+    --redownload          Always download pkgbuilds of targets
+    --noredownload        Skip pkgbuild download if in cache and up to date
+    --redownloadall       Always download pkgbuilds of all AUR packages
+    --provides            Look for matching providers when searching for packages
+    --pgpfetch            Prompt to import PGP keys from PKGBUILDs
+    --useask              Automatically resolve conflicts using pacman's ask flag
+
+    --review <once|menus>
+                          Ask one question per install (default), or show yay's menus
+
+    --sudo <file>         sudo command to use
+    --sudoflags <flags>   Pass arguments to sudo
+    --sudoloop            Loop sudo calls in the background to avoid timeout
+"#
+
+const PAGES: [(str, str, str); 5] = [
+    ("B", "build", r#"Usage: argh {-B --build} [options] [dir]
+options:
+    -i --install          Build and install a PKGBUILD
+
+use 'argh help flags' for global options
+"#),
+    ("G", "getpkgbuild", r#"Usage: argh {-G --getpkgbuild} [options] [package(s)]
+options:
+    -f --force            Force download for existing ABS packages
+    -p --print            Print pkgbuild of packages
+
+use 'argh help flags' for global options
+"#),
+    ("P", "show", r#"Usage: argh {-P --show} [options]
+options:
+    -c --complete         Used for completions
+    -d --defaultconfig    Print default argh configuration
+    -g --currentconfig    Print current argh configuration
+    -s --stats            Display system package statistics
+    -w --news             Print arch news
+    -q --quiet            Only show titles when printing news
+
+use 'argh help flags' for global options
+"#),
+    ("W", "web", r#"Usage: argh {-W --web} [options] [package(s)]
+options:
+    -u --unvote           Remove a vote from AUR package(s)
+    -v --vote             Vote for AUR package(s)
+
+use 'argh help flags' for global options
+"#),
+    ("Y", "yay argh", r#"Usage: argh {-Y --argh} [options] [package(s)]
+options:
+    -c --clean            Remove unneeded dependencies (-cc to ignore optdepends)
+       --gendb            Generates development package DB used for updating
+
+use 'argh help flags' for global options
+"#),
+]
+
+priv fn main_page() -> str {
+    let out = "Usage: argh <command> [options]\n\n    argh                    Upgrade everything\n    argh <words>            Search, then pick what to install\n\nCommands:\n"
+    for c in argghh.commands.list() { out.push("    ${argghh.term.pad_right("${c.name()} ${c.needs}", 23)} ${c.what}\n") }
+    out.push("\nOptions:\n$SOURCES$YES$HELP\nRun 'argh help <command>' for more about one command.\npacman's flags work too, such as 'argh -Syu'. Run 'argh help flags' for those and every setting.\n")
+    out
+}
+
+const SOURCES: str = "    --aur            Only use the AUR\n    --repo           Only use the repositories\n"
+const YES: str = "    -y, --yes        Don't ask, go with the defaults\n"
+const HELP: str = "    -h, --help       Show help\n"
+
+priv fn command_page(c: argghh.commands.Command) -> str {
+    let names = c.names.split(" ")
+    let out = "Usage: argh ${c.name()}${if c.needs == "" { "" } else { " ${c.needs}" }} [options]\n\n${c.what}.\n"
+    if names.len() > 1 { out.push("Other names: ${std.text.join([n.clone() for n in names[1..]], ", ")}\n") }
+    out.push("Same as: argh ${c.flags}\n\nOptions:\n${c.options}")
+    if " install update outdated search info source ".contains(" ${c.name()} ") { out.push(SOURCES) }
+    if " install remove purge update autoremove clean build ".contains(" ${c.name()} ") { out.push(YES) }
+    out.push(HELP)
+    out
+}
+
+/// The page for a command or one of argh's own operations. Without either, the main page.
+pub fn page(op: str, command: str) -> Option<str> {
+    if argghh.commands.find(command) is .Some(c) { return .Some(command_page(c)) }
+    if command == "flags" { return .Some(FLAGS) }
+    if op == "" { return .Some(main_page()) }
+    for p in PAGES { if p.0 == op || " ${p.1} ".contains(" $op ") { return .Some(p.2.clone()) } }
+    .None
+}
