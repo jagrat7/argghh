@@ -1,7 +1,7 @@
 -- Warn when an AUR package's maintainer changes between upgrades.
 --
 -- The known maintainer for each package is stored in a plain text cache file
--- inside the yay cache directory (build_dir). On the first upgrade for a
+-- inside the argghh cache directory (build_dir). On the first upgrade for a
 -- package the current maintainer is recorded without any warning. On
 -- subsequent upgrades:
 --   * same maintainer  → debug "match correct"
@@ -13,7 +13,7 @@
 -- Format: one "pkgname=maintainer" entry per line.
 
 -- missing reliable cfg getter
-local cache_dir = (os.getenv("XDG_CACHE_HOME") or (os.getenv("HOME") .. "/.cache")) .. "/yay"
+local cache_dir = (os.getenv("XDG_CACHE_HOME") or (os.getenv("HOME") .. "/.cache")) .. "/argh"
 local cache_file = cache_dir .. "/maintainer_cache"
 
 local function load_cache()
