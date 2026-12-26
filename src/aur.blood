@@ -100,7 +100,7 @@ pub struct Client {
     proxy: str
 }
 
-pub const AGENT: str = "argghh/0.1.0"
+pub const AGENT: str = "argghh/${argghh.app.VERSION}"
 
 pub fn Client.connect(c: Client) -> argghh.net.Session needs { argghh.net.C, argghh.net.Curl } { argghh.net.open(AGENT, c.proxy) }
 
