@@ -229,9 +229,9 @@ lists are unioned. If any hook returns `skip_menu = true`, argghh applies all ho
 exclusions and skips the native menu. With `skip_menu = false` or no return
 value, hook exclusions are applied first and then the native menu is shown.
 
-More examples: [`doc/examples/recently_modified.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/recently_modified.lua)
+More examples: [`doc/examples/recently_modified.lua`](https://github.com/jagrat7/argghh/blob/main/doc/examples/recently_modified.lua)
 (pre-exclude recently modified AUR upgrades) and
-[`doc/examples/maintainer_change.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/maintainer_change.lua) (warn on
+[`doc/examples/maintainer_change.lua`](https://github.com/jagrat7/argghh/blob/main/doc/examples/maintainer_change.lua) (warn on
 AUR maintainer changes).
 
 Returned exclusions must name packages from `event.data.upgrades`. Unknown
@@ -470,7 +470,7 @@ sources, all topo layers). Transitive repo dependencies pulled in by pacman
 but not explicitly tracked by argghh are **not** included. The callback is
 fire-and-forget: no return value is read.
 
-More examples: [`doc/examples/install_log.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/install_log.lua)
+More examples: [`doc/examples/install_log.lua`](https://github.com/jagrat7/argghh/blob/main/doc/examples/install_log.lua)
 (append every installed/upgraded package to a persistent log file).
 
 ### Example
@@ -524,7 +524,7 @@ the **unfiltered** results are shown rather than aborting the command.
 The callback must return `nil` or an array of `{source=, name=}` tables. Every
 `(source, name)` pair must exist in the input; unknown pairs are an error.
 
-More examples: [`doc/examples/hide_first_submitted.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/hide_first_submitted.lua)
+More examples: [`doc/examples/hide_first_submitted.lua`](https://github.com/jagrat7/argghh/blob/main/doc/examples/hide_first_submitted.lua)
 (hide AUR packages submitted in the last 14 days).
 
 ### Example
@@ -562,7 +562,7 @@ Multiple hooks of the same event **run in registration order**; the **last**
 hook that returns a non-`nil` string wins. A later hook returning `nil` does
 not undo an earlier hook's string.
 
-More examples: [`doc/examples/single_line.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/single_line.lua)
+More examples: [`doc/examples/single_line.lua`](https://github.com/jagrat7/argghh/blob/main/doc/examples/single_line.lua)
 (reproduces `yay.opt.single_line_results` with colored, single-line AUR and
 sync results).
 
