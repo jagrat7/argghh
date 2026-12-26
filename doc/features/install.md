@@ -27,7 +27,7 @@ Preconditions: the baseline, network access, and podman for the container.
 - **Answer the menus.** Run `verify menus`. Every case prints `ok`. `abort` and `diff-refuse` record no commands.
 - **Count the questions.** Run `scripts/verify/container-test`. Every line with `takes one question` starts with `ok`. It counts prompts from argghh and pacman together.
 - **Unannounced removals.** In the same run, the checks under `removals nobody mentioned` start with `ok`. They cover a repository replacement and a conflict that only shows up while packaging.
-- **Install for real.** Run `scripts/verify/container-test`. The last line says that all checks passed.
+- **Install for real.** Run `scripts/verify/container-test`. Both groups end with a line that says all checks passed.
 
 ## Gotchas
 

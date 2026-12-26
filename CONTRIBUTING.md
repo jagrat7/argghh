@@ -6,6 +6,7 @@ Install [Blood](https://github.com/anomalyco/blood) 0.0.22 and Clang 16 or newer
 make build    # build/argh
 make test     # type check and unit tests
 make verify-quick   # broken input, failing servers, full disks, killed runs and sanitizers
+make fuzz     # random input, a few seconds per rule
 make verify   # compare with yay and pacman, changes nothing on your system
 ```
 

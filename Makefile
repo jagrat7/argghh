@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BLOOD ?= blood
 
-.PHONY: deps build test verify verify-quick install uninstall
+.PHONY: deps build test verify verify-quick fuzz install uninstall
 
 deps:
 	$(BLOOD) pkg fetch
@@ -20,9 +20,11 @@ verify-quick: build
 	$(BLOOD) lint
 	scripts/verify/faults
 	scripts/verify/sanitize
-	scripts/verify/fuzz 3
 	scripts/verify/completions
 	$(BLOOD) test --seeds 1000:300 -k "nothing happens silently" -k "a plan that removes"
+
+fuzz: deps
+	scripts/verify/fuzz 3
 
 verify: build
 	scripts/verify/argghh-verify doctor
