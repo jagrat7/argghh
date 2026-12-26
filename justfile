@@ -6,10 +6,12 @@ default:
 deps:
     blood pkg fetch
 
-# Build argghh into build/argh
+# Blood builds for processors from about 2013 on, unless it is told otherwise.
+
+# Build argghh into build/argh, for any x86-64 processor
 build: deps
     mkdir -p build
-    blood build -o build/argh
+    BLOOD_CPU=generic blood build -o build/argh
 
 # Install the built program, by default into /usr/local
 install prefix="/usr/local":
