@@ -11,7 +11,7 @@ Install resolves everything a package needs, shows the build files for review, b
 - `install-review` offers yay's clean and diff menus with `--review menus`.
 - `install-offline` stops when the AUR can't be reached, and never offers another package instead.
 - `install-failure` reports a failed build and installs nothing from it.
-- `remove` removes packages and forgets their tracked commits.
+- `remove` shows everything that goes, asks once, and forgets the tracked commits.
 
 ## How to get to it (user POV)
 

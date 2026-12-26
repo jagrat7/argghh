@@ -5,7 +5,7 @@ Package {
     src: "src"
     toolchain: "0.0.22"
     ffi: Ffi {
-        symbols: ["dlopen", "dlsym", "memfd_create", "fdopen", "fwrite", "fflush", "open", "dup2", "close", "fclose", "memcpy", "setlocale", "regcomp", "regexec", "regfree", "@indirect"]
+        symbols: ["dlopen", "dlsym", "memfd_create", "fdopen", "fwrite", "fflush", "open", "dup2", "close", "fclose", "memcpy", "setlocale", "tcflush", "tcgetattr", "tcsetattr", "kill", "signal", "raise", "argh_on_signal", "regcomp", "regexec", "regfree", "@indirect"]
     }
     deps: [
         Dep { name: "time", source: .Blood, caps: [.Fs] }

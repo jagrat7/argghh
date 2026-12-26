@@ -18,7 +18,7 @@ const SEEN: str = "AUR_SEEN"
 
 priv fn abort() -> argghh.app.Stop { argghh.app.stop("aborting due to user") }
 
-priv fn choose(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>, question: str, preset: str) -> Vec<Build> needs { std.sys.Host } fails { argghh.app.Stop } {
+priv fn choose(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>, question: str, preset: str) -> Vec<Build> needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     for i in 0..builds.len() {
         let b = builds[i].clone()
         let o = a.out
@@ -51,7 +51,7 @@ priv fn choose(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>, que
     picked
 }
 
-pub fn clean(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+pub fn clean(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     let any = false
     for b in builds { if std.sys.Fs.exists(b.dir) ?? false { any = true } }
     if !any { return }
@@ -137,7 +137,7 @@ pub fn mark_seen(a: argghh.app.App, b: Build) needs { std.sys.Host } fails { arg
     if marked.code != 0 { fail argghh.app.stop(marked.stderr.trim()) }
 }
 
-pub fn diff(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+pub fn diff(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     if builds.len() == 0 { return }
     let picked = choose(mut a, builds, foreign, "Diffs to show?", a.cfg.text("answerdiff"))?
     if picked.len() == 0 { return }
@@ -157,7 +157,7 @@ pub fn diff(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs 
     for b in picked { mark_seen(a, b)? }
 }
 
-priv fn editor(mut a: argghh.app.App) -> Vec<str> needs { std.sys.Host } fails { argghh.app.Stop } {
+priv fn editor(mut a: argghh.app.App) -> Vec<str> needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     let configured = argghh.app.words("${a.cfg.text("editor")} ${a.cfg.text("editorflags")}")
     let options: Vec<Vec<str>> = [
         if a.cfg.text("editor") == "" { [] } else { configured }, argghh.app.words(std.sys.Env.var("VISUAL") ?? ""),
@@ -178,7 +178,7 @@ priv fn editor(mut a: argghh.app.App) -> Vec<str> needs { std.sys.Host } fails {
     fail argghh.app.stop("no editor to use")
 }
 
-pub fn edit(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+pub fn edit(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     if builds.len() == 0 { return }
     let picked = choose(mut a, builds, foreign, "PKGBUILDs to edit?", a.cfg.text("answeredit"))?
     if picked.len() == 0 { return }

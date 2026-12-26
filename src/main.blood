@@ -187,7 +187,7 @@ priv fn run(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, 
     if a.args.is("Q query") { if argghh.query.local(mut a) is .Some(code) { return code } }
     if a.args.is("R remove") {
         let args = a.args.clone()
-        let code = a.pacman(args, a.cfg.noconfirm)
+        let code = argghh.approve.remove(mut a, args)?
         if code == 0 {
             let store = argghh.vcs.load(a.vcs_path())?
             store.forget(a.args.targets)

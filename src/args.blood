@@ -46,10 +46,11 @@ pub fn Args.has(a: Args, names: str) -> bool {
     false
 }
 
-/// Whether the first of `names` that was given was given at least twice.
+/// Whether `names`, which mean the same, were given at least twice in all.
 pub fn Args.twice(a: Args, names: str) -> bool {
-    for o in a.options { if listed(" $names ", o.name) { return o.values.len() >= 2 } }
-    false
+    let count: u64 = 0
+    for o in a.options { if listed(" $names ", o.name) { count += o.values.len() } }
+    count >= 2
 }
 
 pub fn Args.values(a: Args, names: str) -> Vec<str> {

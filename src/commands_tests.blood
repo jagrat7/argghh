@@ -57,6 +57,8 @@ test "every word does what its flags do, with options anywhere" (seed: u64, mut 
     let plain: Vec<str> = [row[1].clone()]
     for _ in 0..random.pick(4) {
         let option = OPTIONS.lines()[random.pick(OPTIONS.lines().len())].clone()
+        // Of these two the last one counts, and the order isn't kept here.
+        if (option.starts_with("--aur") && plain.contains("--repo")) || (option.starts_with("--repo") && plain.contains("--aur")) { continue }
         let cut = option.rfind(if option.contains("--mflags") { "=--mflags" } else if option.starts_with("--color") { "=--color" } else { "=" })?
         let typed = option[..cut].clone().split(" ")
         if random.bool() { before.append_cloned(typed) } else { after.append_cloned(typed) }

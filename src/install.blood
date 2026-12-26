@@ -189,7 +189,7 @@ priv fn import_keys(mut a: argghh.app.App, keys: Vec<(str, str)>) needs { std.sy
 }
 
 /// yay's question about missing keys, for `review = "menus"`.
-priv fn confirm_keys(mut a: argghh.app.App, keys: Vec<(str, str)>) -> bool needs { std.sys.Stdio } {
+priv fn confirm_keys(mut a: argghh.app.App, keys: Vec<(str, str)>) -> bool needs { std.sys.Stdio, argghh.net.C } {
     a.out.operation("PGP keys need importing:")
     for k in keys {
         let line = "${a.out.cyan(k.0)}, required by: ${a.out.cyan(k.1)}"
@@ -246,7 +246,7 @@ priv fn pin(a: argghh.app.App, mut builds: Vec<argghh.menu.Build>) needs { std.s
 }
 
 /// Asks again about build files that the user's own hook changed after the screen.
-priv fn review_hooked(mut a: argghh.app.App, mut job: Job) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+priv fn review_hooked(mut a: argghh.app.App, mut job: Job) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     for b in mut job.builds {
         if b.pin is .Some(p) {
             if p.holds(a, b.dir) { continue }
@@ -363,7 +363,8 @@ priv fn install_sync(mut a: argghh.app.App, mut job: Job, approval: argghh.appro
         if !approval.names_removals() || !a.is_locked() { break }
     }
     if approval.is_stale(argghh.approve.databases(a)) && !covered { a.out.warn("The package databases changed after you agreed, so pacman will ask.") }
-    if a.pacman(args, covered) != 0 {
+    let code = if approval.names_removals() { a.pacman_now(args, covered) } else { a.pacman(args, covered) }
+    if code != 0 {
         job.is_over = true
         fail argghh.app.stop("error installing repo packages")
     }
@@ -393,6 +394,17 @@ priv fn real_conflicts(a: argghh.app.App, archives: Vec<argghh.aur.Pkg>) -> Vec<
     let coming: Vec<str> = [p.name.clone() for p in archives]
     let out: Vec<(str, str)> = []
     for p in archives { for old in argghh.approve.clashes(p, installed, coming) { out.push((p.name.clone(), old.clone())) } }
+    out
+}
+
+/// Packages that somebody installed since the plan in a newer version than these archives have. `l` is from before it.
+priv fn overtaken(a: argghh.app.App, l: argghh.db.Local, archives: Vec<argghh.aur.Pkg>) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let before = l.all()
+    let out: Vec<str> = []
+    for now in a.open_local()?.all() {
+        let is_new = !before.any({ p => p.name == now.name && p.version == now.version })
+        if is_new && archives.any({ p => p.name == now.name && argghh.vercmp.compare(now.version, p.version) > 0 }) { out.push("${now.name}-${now.version}") }
+    }
     out
 }
 
@@ -447,21 +459,26 @@ priv fn install_built(mut a: argghh.app.App, mut job: Job, approval: argghh.appr
     args.remove("confirm noconfirm c clean i install q quiet y refresh u sysupgrade w downloadonly asdeps asexplicit")
     args.op = "U"
     let archives: Vec<argghh.aur.Pkg> = if approval.names_removals() { [argghh.approve.read_archive(f)? for f in files] } else { [] }
+    let odd = unexpected(archives, layer, [b.base.clone() for b in job.builds if argghh.pins.has_pkgver(std.sys.Fs.read_text(std.path.join(b.dir, "PKGBUILD")) catch { _ => "" })])
     let removes: Vec<(str, str)> = []
+    let newer: Vec<str> = []
     loop {
         if approval.names_removals() { a.get_ready() catch { argghh.app.Stop { message, code } => {
                 job.is_over = true
                 fail argghh.app.Stop { message, code }
             } } }
         removes = real_conflicts(a, archives)?
+        newer = overtaken(a, l, archives)?
         if !approval.names_removals() || !a.is_locked() { break }
     }
-    let odd = unexpected(archives, layer, [b.base.clone() for b in job.builds if argghh.pins.has_pkgver(std.sys.Fs.read_text(std.path.join(b.dir, "PKGBUILD")) catch { _ => "" })])
     for x in odd { a.out.warn("The build made $x, which is not what its build files said. pacman will ask.") }
     for x in approval.surprises(removes) { a.out.warn("${x.0} conflicts with ${x.1}, which its build files did not mention. pacman will ask.") }
-    if approval.may_replace(removes) { args.add("ask", argghh.approve.REPLACE_CONFLICTS) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    for x in newer { a.out.warn("$x was installed meanwhile, which is newer than what was built. pacman will ask.") }
+    if odd.len() == 0 && approval.may_replace(removes) { args.add("ask", argghh.approve.REPLACE_CONFLICTS) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
     args.targets = files.clone()
-    if a.pacman(args, approval.covers_built(removes) && odd.len() == 0) != 0 {
+    let covered = approval.covers_built(removes) && odd.len() + newer.len() == 0
+    let code = if approval.names_removals() { a.pacman_now(args, covered) } else { a.pacman(args, covered) }
+    if code != 0 {
         job.is_over = true
         fail argghh.app.stop("error installing: ${std.text.join(files, " ")}")
     }
@@ -471,7 +488,7 @@ priv fn install_built(mut a: argghh.app.App, mut job: Job, approval: argghh.appr
 }
 
 /// Whether to remove make dependencies afterwards, asked before the build starts.
-priv fn wants_make_removed(mut a: argghh.app.App, job: Job) -> bool needs { std.sys.Stdio } {
+priv fn wants_make_removed(mut a: argghh.app.App, job: Job) -> bool needs { std.sys.Stdio, argghh.net.C } {
     if job.make_deps.len() == 0 || job.download_only { return false }
     match a.cfg.text("removemake") {
         "yes" => true,
@@ -535,8 +552,8 @@ priv fn makes_debug(a: argghh.app.App) -> bool needs { std.sys.Process } {
     on
 }
 
-/// Shows the whole plan and asks once. When only pacman has something to do, its own question is the one.
-priv fn approve(mut a: argghh.app.App, job: Job, wanted: FromRepos, r: argghh.db.Repos, installed: Vec<argghh.db.Installed>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>, mut skipped: Option<argghh.ranges.Choice>) -> Option<argghh.approve.Approval> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+/// Shows the whole plan and asks once. When pacman has to ask about its part anyway, and there is no other, its question is the one.
+priv fn approve(mut a: argghh.app.App, job: Job, wanted: FromRepos, r: argghh.db.Repos, installed: Vec<argghh.db.Installed>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>, mut skipped: Option<argghh.ranges.Choice>) -> Option<argghh.approve.Approval> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     let built: Vec<str> = []
     for layer in layers { for n in layer { if n.info.source.is_built() { built.push(n.name.clone()) } } }
     let has_sync = wanted.targets.len() > 0 || wanted.upgrade
@@ -556,9 +573,12 @@ priv fn approve(mut a: argghh.app.App, job: Job, wanted: FromRepos, r: argghh.db
     let removes_make = job.make_deps.len() > 0 && !job.download_only && a.cfg.text("removemake") != "no"
     let has_surprise = keys.len() + replaces.len() + odd.len() + a.swaps.len() > 0 || removes_make
     let is_plain = shared.len() + from_repos.len() == 0 && !(job.builds.len() > 0 && has_sync) && !has_surprise
-    if is_plain { return .Some(argghh.approve.without_plan(a.cfg, a.args)) }
+    let changes_nothing = !has_sync && !job.install_built
+    if is_plain && (a.cfg.noconfirm || changes_nothing) { return .Some(argghh.approve.without_plan(a.cfg, a.args)) }
     let preview = if wanted.answer is .Some(shown) { argghh.approve.preview(a, r, installed, shown, wanted.upgrade, wanted.known) } else { argghh.approve.Preview { asks: has_sync } }
     if wanted.is_stale { preview.asks = has_sync }
+    if is_plain && preview.asks { return .Some(argghh.approve.without_plan(a.cfg, a.args)) }
+    for name in job.targets { if a.ignores(name, []) { a.notes.push("$name is in IgnorePkg, and is installed because you named it.") } }
     let facts = argghh.approve.Facts {
         preview: move preview,
         shared: move shared,
@@ -592,7 +612,7 @@ pub fn run(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, instal
     present(mut a, layers, mut job)
     // Pacman takes a while to answer, and only the plan matters for that, so ask while the build files arrive.
     let wanted = from_repos(layers)
-    let is_shown = a.asks_once() && (wanted.targets.len() > 0 || wanted.upgrade) && (a.swaps.len() > 0 || layers.any({ x => x.any({ n => n.info.source.is_built() }) }))
+    let is_shown = a.asks_once() && (wanted.targets.len() > 0 || wanted.upgrade) && (!a.cfg.noconfirm || a.swaps.len() > 0 || layers.any({ x => x.any({ n => n.info.source.is_built() }) }))
     wanted.databases = databases.clone()
     let view = a.clone()
     let collected: Result<Vec<argghh.menu.Build>, argghh.app.Stop> = .Ok([])
@@ -630,7 +650,7 @@ pub fn run(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, instal
 }
 
 /// Builds and installs what the user agreed to.
-priv fn carry_out(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, installed: Vec<argghh.db.Installed>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+priv fn carry_out(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, installed: Vec<argghh.db.Installed>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     let once = a.asks_once()
     check_pins(a, mut job, job.builds.clone())?
     fetch_sources(mut a, job.builds)

@@ -142,7 +142,7 @@ priv fn ensure_srcinfo(mut a: argghh.app.App, dir: str) needs { std.sys.Host } f
 }
 
 /// Lets the user leave out some packages of a build that makes several.
-priv fn choose_outputs(mut a: argghh.app.App, packages: Vec<argghh.aur.Pkg>) -> Vec<argghh.aur.Pkg> needs { std.sys.Stdio } {
+priv fn choose_outputs(mut a: argghh.app.App, packages: Vec<argghh.aur.Pkg>) -> Vec<argghh.aur.Pkg> needs { std.sys.Stdio, argghh.net.C } {
     if packages.len() < 2 || a.asks_once() { return packages.clone() }
     for i in 0..packages.len() {
         let line = "${a.out.magenta("${i + 1} ")}${a.out.bold(packages[i].name)} ${a.out.cyan(packages[i].version)}"

@@ -6,7 +6,7 @@ MEANWHILE runs in a shell while the first question waits for its answer.
 """
 import os, pty, re, select, subprocess, sys, time
 
-PROMPT = re.compile(r"(\[[YyNn]/[YyNn](/d)?\]|\(default=[^)]*\):|to skip|select).{0,40}$")
+PROMPT = re.compile(r"(\[[YyNn]/[YyNn]\]|\(default=[^)]*\):|(Enter|Type y) (for|to) .*|select.{0,40})$")
 
 
 def main():
