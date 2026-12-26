@@ -152,7 +152,7 @@ def simulate(binary, case, extra=(), answers=None):
     result = run(argv, env=env, cwd=home) if answers is None else interact(argv, env, home, answers)
     commands = []
     for line in log.read_text().splitlines():
-        words = [w.replace(str(home / ".cache/argh"), "CACHE").replace(str(home / ".cache/yay"), "CACHE") for w in line.split(" ")]
+        words = [w.replace(str(home / ".cache/argh"), "CACHE").replace(str(home / ".cache/yay"), "CACHE") for w in re.sub(r" (--[a-z-]+)=", r" \1 ", line).split(" ")]  # "--name value" means the same
         if words[0] in ("sudo", "pacman") and "-R" in words and "-u" in words:
             words = [w for w in words if w != "-s"]  # on purpose: argh names every package it removes itself, yay lets pacman pick more
         cut = words.index("--") if "--" in words else len(words)

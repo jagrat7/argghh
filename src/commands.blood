@@ -34,6 +34,7 @@ pub fn list() -> Vec<Command> {
         Command { names: "news", flags: "-Pw", all: "-Pww", what: "Show new Arch news", options: "    --all            Show older news too\n" },
         Command { names: "stats statistics", flags: "-Ps", what: "Show statistics about installed packages" },
         Command { names: "config settings", flags: "-Pg", what: "Print the settings in use" },
+        Command { names: "setup", flags: "-Y --setup", what: "Upgrade from the repositories and remove packages without your password", options: "    --undo           Ask for it again\n" },
     ]
 }
 
@@ -144,7 +145,7 @@ pub fn translate(words: Vec<str>) -> Option<(str, Vec<str>)> fails { argghh.args
         if files > 0 && files < targets.len() { fail argghh.args.Failure { message: "install package files and packages by name separately" } }
         if files > 0 { flags = "-U" }
     }
-    let out: Vec<str> = [move flags]
+    let out: Vec<str> = [part.clone() for part in flags.split(" ")]
     out.append_move(move rest)
     if piped { out.push("-") }
     out.push("--")

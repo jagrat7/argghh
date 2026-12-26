@@ -28,7 +28,7 @@ const GLOBALS: str = " b dbpath r root v verbose arch cachedir color config debu
 
 const WITH_VALUE: str = " dbpath b root r sysroot config ignore assume-installed overwrite ask cachedir hookdir logfile ignoregroup arch print-format gpgdir color aururl aurrpcurl mflags gpgflags gitflags builddir editor editorflags makepkg makepkgconf pacman git gpg sudo sudoflags requestsplitn answerclean answerdiff answeredit answerupgrade completioninterval sortby searchby review "
 
-const OPTIONS: str = " - -- ask h help disable-download-timeout sysroot d nodeps assume-installed dbonly noprogressbar numberupgrades noscriptlet p print print-format asdeps asexplicit ignore ignoregroup needed overwrite f force c changelog deps e explicit g groups i info k check l list m foreign n native o owns file q quiet s search t unrequired u upgrades cascade nosave recursive unneeded clean sysupgrade w downloadonly y refresh x regex machinereadable disable-sandbox aururl aurrpcurl save afterclean cleanafter keepsrc devel topdown bottomup completioninterval sortby searchby redownload redownloadall noredownload rebuild rebuildall rebuildtree norebuild batchinstall answerclean noanswerclean answerdiff noanswerdiff answeredit noansweredit answerupgrade noanswerupgrade gpgflags mflags gitflags builddir editor editorflags makepkg makepkgconf nomakepkgconf pacman git gpg sudo sudoflags requestsplitn sudoloop provides pgpfetch cleanmenu diffmenu editmenu useask combinedupgrade a aur N repo removemake noremovemake askremovemake askyesremovemake complete stats news gendb currentconfig defaultconfig singlelineresults doublelineresults separatesources unvote vote install review "
+const OPTIONS: str = " - -- ask h help disable-download-timeout sysroot d nodeps assume-installed dbonly noprogressbar numberupgrades noscriptlet p print print-format asdeps asexplicit ignore ignoregroup needed overwrite f force c changelog deps e explicit g groups i info k check l list m foreign n native o owns file q quiet s search t unrequired u upgrades cascade nosave recursive unneeded clean sysupgrade w downloadonly y refresh x regex machinereadable disable-sandbox aururl aurrpcurl save afterclean cleanafter keepsrc devel topdown bottomup completioninterval sortby searchby redownload redownloadall noredownload rebuild rebuildall rebuildtree norebuild batchinstall answerclean noanswerclean answerdiff noanswerdiff answeredit noansweredit answerupgrade noanswerupgrade gpgflags mflags gitflags builddir editor editorflags makepkg makepkgconf nomakepkgconf pacman git gpg sudo sudoflags requestsplitn sudoloop provides pgpfetch cleanmenu diffmenu editmenu useask combinedupgrade a aur N repo removemake noremovemake askremovemake askyesremovemake complete stats news gendb setup undo currentconfig defaultconfig singlelineresults doublelineresults separatesources unvote vote install review "
 
 /// Options that take a list separated by commas. Every other value may contain commas.
 const LISTS: str = " ignore ignoregroup "
@@ -98,8 +98,10 @@ priv fn Args.format(a: Args, globals: bool, mut out: Vec<str>) {
     for o in a.options {
         if is_global(o.name) != globals || o.name == "--" { continue }
         for value in o.values {
-            out.push(dashed(o.name))
-            if takes_value(o.name) { out.push(value.clone()) }
+            // In one word, so that sudo's rule can't take the value for a package.
+            let is_long = o.name.len() > 1
+            out.push(if takes_value(o.name) && is_long { "${dashed(o.name)}=$value" } else { dashed(o.name) })
+            if takes_value(o.name) && !is_long { out.push(value.clone()) }
         }
     }
 }

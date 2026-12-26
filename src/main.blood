@@ -206,7 +206,9 @@ priv fn run(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, 
         return 0
     }
     if a.args.is("Y yay argh") {
-        if a.args.has("gendb") {
+        if a.args.has("setup") {
+            return argghh.nopassword.run(mut a)?
+        } else if a.args.has("gendb") {
             argghh.sync.record_commits(mut a)?
         } else if a.args.has("c clean") {
             return argghh.extras.remove_hanging(mut a)?

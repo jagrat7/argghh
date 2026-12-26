@@ -56,7 +56,7 @@ _argh() {
 
   _init_completion || return
 
-  local commands='install remove purge update outdated search info list files owner autoremove clean build source news stats config help'
+  local commands='install remove purge update outdated search info list files owner autoremove clean build source news stats config setup help'
   if [[ $cword == 1 && $cur != -* ]]; then
     COMPREPLY=($(compgen -W "$commands" -- "$cur"))
     return
@@ -70,7 +70,7 @@ _argh() {
     owner | owns) _filedir; return ;;
     help) COMPREPLY=($(compgen -W "$commands flags" -- "$cur")); return ;;
     update | upgrade | up) [[ $prev == --ignore ]] && _pacman_pkg Qq; return ;;
-    outdated | updates | search | find | autoremove | prune | orphans | clean | cleanup | autoclean | news | stats | statistics | config | settings) return ;;
+    outdated | updates | search | find | autoremove | prune | orphans | clean | cleanup | autoclean | news | stats | statistics | config | settings | setup) return ;;
     esac
   else
     case ${words[1]} in
@@ -91,6 +91,7 @@ _argh() {
     news) COMPREPLY=($(compgen -W '--all -h --help' -- "$cur")); return ;;
     stats | statistics) COMPREPLY=($(compgen -W '-h --help' -- "$cur")); return ;;
     config | settings) COMPREPLY=($(compgen -W '-h --help' -- "$cur")); return ;;
+    setup) COMPREPLY=($(compgen -W '--undo -h --help' -- "$cur")); return ;;
     esac
   fi
 

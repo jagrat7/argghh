@@ -22,6 +22,8 @@ Conflicts, replacements, PGP keys and unsupported architectures are on the same 
 
 argghh asks something else only when it can't know the answer: which package you meant when you name something that several provide, which AUR package to trust for a dependency, or what to do about a conflict between repository packages. For yay's menus, set `yay.opt.review = "menus"` or run `argh --review menus --save`.
 
+To upgrade from the repositories and remove packages without typing your password, run `argh setup` once. Installing something new and the AUR still ask for it. [What that changes](doc/password.md)
+
 ## Speed
 
 An AUR install starts building about twice as soon as with yay. The build itself is the same work. Searches that include the AUR are about twice as fast, and package details and lists are instant.
@@ -89,6 +91,7 @@ sudo make install   # the command is `argh`
 | `argh source <package>` | Get the build files |
 | `argh news` | Show Arch news |
 | `argh stats` | Show statistics |
+| `argh setup` | Upgrade from the repositories and remove packages without your password |
 
 Common other words work as well, such as `uninstall`, `rm` or `delete` for `remove`, and `add` or `get` for `install`. `argh help <command>` shows a command's options. Add `--yes` to skip the question.
 

@@ -20,7 +20,7 @@ set -l listgroups "(pacman -Sg)\t'Package Group'"
 
 # pacman's flags, which don't go with the plain-word commands
 set -l flagged '__fish_contains_opt -s S -s D -s Q -s R -s U -s T -s F -s Y -s W -s P -s G -s B database query sync remove upgrade deptest files show getpkgbuild web argh build'
-set -l noopt 'not begin; __fish_contains_opt -s S -s D -s Q -s R -s U -s T -s F -s Y -s W -s P -s G -s B database query sync remove upgrade deptest files show getpkgbuild web argh build; or __fish_seen_subcommand_from install add i get remove uninstall rm delete del erase update upgrade up outdated updates search find info show view details list ls installed files contents owner owns autoremove prune orphans clean cleanup autoclean build make source src pkgbuild stats statistics config settings purge news help; end'
+set -l noopt 'not begin; __fish_contains_opt -s S -s D -s Q -s R -s U -s T -s F -s Y -s W -s P -s G -s B database query sync remove upgrade deptest files show getpkgbuild web argh build; or __fish_seen_subcommand_from install add i get remove uninstall rm delete del erase update upgrade up outdated updates search find info show view details list ls installed files contents owner owns autoremove prune orphans clean cleanup autoclean build make source src pkgbuild stats statistics config settings setup purge news help; end'
 set -l database '__fish_contains_opt -s D database'
 set -l query '__fish_contains_opt -s Q query'
 set -l remove '__fish_contains_opt -s R remove'
@@ -51,12 +51,13 @@ complete -c $progname -n __fish_is_first_token -a source -d 'Download a package\
 complete -c $progname -n __fish_is_first_token -a news -d 'Show new Arch news'
 complete -c $progname -n __fish_is_first_token -a stats -d 'Show statistics about installed packages'
 complete -c $progname -n __fish_is_first_token -a config -d 'Print the settings in use'
+complete -c $progname -n __fish_is_first_token -a setup -d 'Upgrade from the repositories and remove packages without your password'
 complete -c $progname -n __fish_is_first_token -a help -d 'Show help'
 complete -c $progname -n '__fish_seen_subcommand_from install add i get info show view details source src pkgbuild' -xa "$listall"
 complete -c $progname -n '__fish_seen_subcommand_from remove uninstall rm delete del erase purge files contents list ls installed' -xa "$listinstalled"
 complete -c $progname -n '__fish_seen_subcommand_from build make' -xa "(__fish_complete_directories)"
 complete -c $progname -n '__fish_seen_subcommand_from owner owns install add i get' -F
-complete -c $progname -n '__fish_seen_subcommand_from help' -xa "install remove purge update outdated search info list files owner autoremove clean build source news stats config flags"
+complete -c $progname -n '__fish_seen_subcommand_from help' -xa "install remove purge update outdated search info list files owner autoremove clean build source news stats config setup flags"
 complete -c $progname -n "not $flagged" -s h -l help -d "Show help"
 
 complete -c $progname -n '__fish_seen_subcommand_from install add i get' -l needed -d "Skip packages that are already up to date"
@@ -95,6 +96,7 @@ complete -c $progname -n '__fish_seen_subcommand_from source src pkgbuild' -l fo
 complete -c $progname -n '__fish_seen_subcommand_from source src pkgbuild' -l aur -d "Only use the AUR"
 complete -c $progname -n '__fish_seen_subcommand_from source src pkgbuild' -l repo -d "Only use the repositories"
 complete -c $progname -n '__fish_seen_subcommand_from news' -l all -d "Show older news too"
+complete -c $progname -n '__fish_seen_subcommand_from setup' -l undo -d "Ask for it again"
 
 # Primary operations
 complete -c $progname -s D -f -l database -n "$noopt || $database" -d 'Modify the package database'

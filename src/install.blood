@@ -355,7 +355,7 @@ priv fn install_sync(mut a: argghh.app.App, mut job: Job, approval: argghh.appro
     }
     let covered = false
     loop {
-        if approval.names_removals() { a.get_ready() catch { argghh.app.Stop { message, code } => {
+        if approval.names_removals() { a.get_ready(if job.builds.len() == 0 { .Some(args.clone()) } else { .None }) catch { argghh.app.Stop { message, code } => {
                 job.is_over = true
                 fail argghh.app.Stop { message, code }
             } } }
@@ -463,7 +463,7 @@ priv fn install_built(mut a: argghh.app.App, mut job: Job, approval: argghh.appr
     let removes: Vec<(str, str)> = []
     let newer: Vec<str> = []
     loop {
-        if approval.names_removals() { a.get_ready() catch { argghh.app.Stop { message, code } => {
+        if approval.names_removals() { a.get_ready(.None) catch { argghh.app.Stop { message, code } => {
                 job.is_over = true
                 fail argghh.app.Stop { message, code }
             } } }

@@ -153,8 +153,7 @@ pub fn App.pacman_argv(a: App, args: argghh.args.Args, noconfirm: bool) -> Vec<s
     argv.push(a.cfg.text("pacmanbin"))
     argv.append_move(move command)
     if noconfirm { argv.push("--noconfirm") }
-    argv.push("--config")
-    argv.push(a.cfg.text("pacmanconf"))
+    argv.push("--config=${a.cfg.text("pacmanconf")}")
     argv.push("--")
     argv.append_cloned(args.targets)
     let program = argv[0].split("/")
@@ -181,9 +180,10 @@ pub fn App.pacman_now(mut a: App, args: argghh.args.Args, noconfirm: bool) -> u8
 
 /// Gets everything that takes time out of the way before a last look at the databases: another pacman that is running,
 /// and sudo asking for the password. `pacman -T` does nothing, and also works when sudo's rules only allow pacman.
-pub fn App.get_ready(mut a: App) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+/// `only` is what pacman is about to do, when nothing after it needs the password.
+pub fn App.get_ready(mut a: App, only: Option<argghh.args.Args>) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let program = a.cfg.text("sudobin").split("/")
-    if !is_root() && program[program.len() - 1] == "sudo" && !a.sudo_forgets {
+    if !is_root() && program[program.len() - 1] == "sudo" && !a.sudo_forgets && !(if only is .Some(args) { argghh.nopassword.is_free(a, args) } else { false }) {
         let ask: Vec<str> = [a.cfg.text("sudobin")]
         ask.append_move(words(a.cfg.text("sudoflags")))
         let quiet = ask.clone()

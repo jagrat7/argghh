@@ -495,6 +495,7 @@ _pacman_zsh_comp() {
 		'news:Show new Arch news'
 		'stats:Show statistics about installed packages'
 		'config:Print the settings in use'
+		'setup:Upgrade from the repositories and remove packages without your password'
 		'help:Show help'
 	)
 	if (( CURRENT == 2 )) && [[ $words[2] != -* ]]; then
@@ -510,7 +511,7 @@ _pacman_zsh_comp() {
 			owner|owns) _files; return ;;
 			help) commands+=('flags:Show every flag and setting'); _describe -t commands 'argh command' commands; return ;;
 			update|upgrade|up) [[ $words[CURRENT-1] == --ignore ]] && _pacman_completions_installed_packages; return ;;
-			outdated|updates|search|find|autoremove|prune|orphans|clean|cleanup|autoclean|news|stats|statistics|config|settings) return ;;
+			outdated|updates|search|find|autoremove|prune|orphans|clean|cleanup|autoclean|news|stats|statistics|config|settings|setup) return ;;
 		esac
 	else
 		case $words[2] in
@@ -531,6 +532,7 @@ _pacman_zsh_comp() {
 			news) compadd -- --all -h --help; return ;;
 			stats|statistics) compadd -- -h --help; return ;;
 			config|settings) compadd -- -h --help; return ;;
+			setup) compadd -- --undo -h --help; return ;;
 		esac
 	fi
 

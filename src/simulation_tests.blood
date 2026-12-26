@@ -145,7 +145,7 @@ priv fn transact(argv: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.S
     let targets: Vec<str> = [argv[i].clone() for i in cut + 1..argv.len()]
     let flags: Vec<str> = [argv[i].clone() for i in 0..cut]
     let ignored: Vec<str> = []
-    for i in 0..flags.len() { if flags[i] == "--ignore" { ignored.push(flags[i + 1].clone()) } }
+    for f in flags { if f.starts_with("--ignore=") { ignored.push(f[9..].clone()) } }
     if flags.contains("-D") || flags.contains("-T") { return answer(0, "") }
     let installed = known("/installed")
     let c = Change {}
@@ -181,7 +181,7 @@ priv fn transact(argv: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.S
         return answer(0, lines)
     }
     let asks = !flags.contains("--noconfirm")
-    if !asks && out.len() > 0 && !flags.contains("--ask") { return answer(1, "") }
+    if !asks && out.len() > 0 && !flags.any({ f => f.starts_with("--ask=") }) { return answer(1, "") }
     c.gone.append_cloned(out)
     let plan = last_plan(std.sys.Stdio.Capture.stdout_text() catch { _ => "" })
     if !asks {

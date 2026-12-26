@@ -45,6 +45,7 @@ Read-only. It prints the versions, whether the build is newer than the sources, 
 | `build-files [CASE..]` | Downloads of build files survive bad answers, interruptions and broken folders, against an AUR on this machine | git |
 | `same-as-pacman` | `-Q`, `-Ql`, `-Qo`, `-Sl` and `-Si` are pacman's to the byte, also on damaged databases. Random searches find what pacman finds | pacman |
 | `container-test` | Packages are really built, installed, upgraded and removed, with one question each | podman, network |
+| `container-test password-steps` | `argh setup` takes the password away for repository packages only, and gives nobody root | podman, network |
 | `argghh-verify bench` | Speed against yay and paru, taking turns | yay, paru, idle machine |
 | `blood test --seeds 300` | The rules in `src/*_tests.blood`, on random input. `simulation_tests` runs whole installs while somebody else changes the machine | |
 | `scripts/verify/completions` | Every command word, aliases too, completes the options its help lists | bash, or also fish and zsh |
@@ -60,7 +61,7 @@ Pick the features to check from [the feature map](../../../doc/features/README.m
 
 ## Evidence
 
-Everything goes to `build/verify/`: `read.json`, `install.json`, `menus.json`, `repos.json`, `bench.json` and `container.log`. Each JSON entry has the exact command, both outputs, both exit statuses and the recorded privileged commands.
+Everything goes to `build/verify/`: `read.json`, `install.json`, `menus.json`, `repos.json`, `bench.json` and `container-steps.log`. Each JSON entry has the exact command, both outputs, both exit statuses and the recorded privileged commands.
 
 - Read the recorded commands, not only the word `same`. Two empty lists also match.
 - `same, but nothing was run` means both programs had nothing to do, such as `-Su` on an up-to-date system. It proves nothing about the feature.
