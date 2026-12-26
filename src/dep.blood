@@ -1,0 +1,72 @@
+namespace argghh.dep
+
+/// A dependency such as `glibc>=2.38`, split into its parts.
+pub struct Dep {
+    name: str
+    op: str
+    version: str
+}
+
+priv fn is_op(b: u8) -> bool { b == '<' || b == '>' || b == '=' }
+
+pub fn parse(text: str) -> Dep {
+    let start: u64 = 0
+    while start < text.len() && !is_op(text.byte(start)) { start += 1 }
+    let end = start
+    while end < text.len() && is_op(text.byte(end)) { end += 1 }
+    if end == text.len() { return Dep { name: text[..start].clone(), op: "", version: "" } }
+    Dep { name: text[..start].clone(), op: text[start..end].clone(), version: text[end..].clone() }
+}
+
+pub fn Dep.show(d: Dep) -> str { "${d.name}${d.op}${d.version}" }
+
+pub fn version_ok(have: str, op: str, want: str) -> bool {
+    if op == "" { return true }
+    let order = argghh.vercmp.compare(have, want)
+    match op {
+        "=" => order == 0,
+        "<" => order < 0,
+        "<=" => order <= 0,
+        ">" => order > 0,
+        ">=" => order >= 0,
+        _ => true,
+    }
+}
+
+pub fn Dep.names(d: Dep, name: str, version: str) -> bool { d.name == name && version_ok(version, d.op, d.version) }
+
+/// libalpm's rule: a provide without a version never satisfies a versioned dependency.
+pub fn Dep.provided_by(d: Dep, given: str) -> bool {
+    let p = parse(given)
+    p.name == d.name && (d.op == "" || (p.op == "=" && version_ok(p.version, d.op, d.version)))
+}
+
+/// The AUR rule, which lets an unversioned provide stand for the package's own version.
+pub fn Dep.provided_by_aur(d: Dep, given: str, package_version: str) -> bool {
+    let p = parse(given)
+    let version = if p.op == "" { package_version.clone() } else { p.version.clone() }
+    p.name == d.name && version_ok(version, d.op, d.version)
+}
+
+pub fn Dep.met_by_aur(d: Dep, pkg: argghh.aur.Pkg) -> bool {
+    if d.names(pkg.name, pkg.version) { return true }
+    for p in pkg.provides { if d.provided_by_aur(p, pkg.version) { return true } }
+    false
+}
+
+/// Whether `name` follows Arch's rules for package names. Anything else must not reach a path or a command.
+pub fn is_safe_name(name: str) -> bool {
+    if name == "" || name.starts_with("-") || name.starts_with(".") { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && b != '@' && b != '.' && b != '_' && b != '+' && b != '-' { return false }
+    }
+    true
+}
+
+/// Splits `repo/name` into its parts. The repository is empty when none is given.
+pub fn split_repo(target: str) -> (str, str) {
+    let at = target.find("/") catch { NotFound { .. } => return ("", target.clone()) }
+    (target[..at].clone(), target[at + 1..].clone())
+}

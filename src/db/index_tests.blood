@@ -1,0 +1,176 @@
+/// Package databases: what was put in is what comes out, whatever it is, and damage is noticed.
+namespace argghh.db
+
+priv const STAMP: Stamp = Stamp { size: 1, modified: 2, changed: 3, inode: 4 }
+
+/// Adds a file to an archive.
+fn put(mut tar: std.bytes.Bytes, kind: u8, path: str, body: [u8]) {
+    let start = tar.len()
+    tar.resize(start + 512, 0)
+    let name: [u8] = path
+    for i in 0..name.len() { tar.set(start + i, name[i]) }
+    let size = body.len()
+    for i in 0..11 {
+        tar.set(start + 134 - i, (size % 8).to_u8() + 48)
+        size /= 8
+    }
+    tar.set(start + 156, kind)
+    tar.push_bytes(body)
+    tar.resize((tar.len() + 511) / 512 * 512, 0)
+}
+
+/// Adds a package's description, with a long name written in one of the ways archives do it.
+priv fn put_desc(mut tar: std.bytes.Bytes, folder: str, body: str, mut random: std.Tape) {
+    if folder.len() <= 90 && random.pick(3) > 0 { return put(mut tar, '0', "$folder/desc", body) }
+    if random.bool() && folder.len() <= 150 {
+        let start = tar.len()
+        put(mut tar, '0', "desc", body)
+        let prefix: [u8] = folder
+        for i in 0..prefix.len() { tar.set(start + 345 + i, prefix[i]) }
+        let magic: [u8] = "ustar"
+        for i in 0..5 { tar.set(start + 257 + i, magic[i]) }
+        return
+    }
+    let record = " path=$folder/desc\n"
+    let size = record.len() + 2
+    if size + 1 > 99 { size += 1 }
+    put(mut tar, 'x', "PaxHeader", "$size$record")
+    put(mut tar, '0', folder[..std.num.min(folder.len(), 90)], body)
+}
+
+struct Pack {
+    name: str
+    description: str
+    groups: Vec<str>
+    provides: Vec<str>
+    depends: Vec<str>
+    size: u64
+}
+
+priv fn some_values(mut random: std.Tape) -> Vec<str> {
+    let pool: [str; 6] = ["tools", "lib=1.2-3", "Virtual", "so.6=6-64", "base>=2", "x"]
+    [pool[random.pick(6)].clone() for _i in 0..random.pick(3)]
+}
+
+priv fn draw_pack(mut random: std.Tape, i: u64) -> Pack {
+    let long = if random.pick(4) == 0 { std.text.repeat("x", random.pick(70) + 80) } else { "" }
+    let words: [str; 8] = ["Tool", "ÉDITEUR", "straße", "lib", "日本", "a", "Web browser", "über"]
+    Pack {
+        name: "p$i$long${["", "+", "-Git"][random.pick(3)]}",
+        description: std.text.join([words[random.pick(8)].clone() for _i in 0..random.pick(4)], " "),
+        groups: some_values(mut random), provides: some_values(mut random), depends: some_values(mut random),
+        size: random.uint_span(0, 9_000_000_000),
+    }
+}
+
+priv fn block(key: str, values: Vec<str>) -> str { if values.len() == 0 { "" } else { "%$key%\n${std.text.join(values, "\n")}\n\n" } }
+
+/// A database with some packages, and the packages in the order of their names.
+priv fn draw_database(mut random: std.Tape) -> (std.bytes.Bytes, Vec<Pack>) {
+    let all: Vec<Pack> = [draw_pack(mut random, i) for i in 0..random.pick(6)]
+    let tar = std.bytes.Bytes.new()
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    for i in 0..order.len() { order.swap(i, i + random.pick(order.len() - i)) }
+    for i in order {
+        let p = all[i].clone()
+        let parts = [
+            block("DESC", if p.description == "" { [] } else { [p.description.clone()] }), block("GROUPS", p.groups), block("PROVIDES", p.provides), block("DEPENDS", p.depends),
+            "%ISIZE%\n${p.size}\n\n", "%UNKNOWN%\nnews from the future\n\n",
+        ]
+        let turn = random.pick(6)
+        let body = "%NAME%\n${p.name}\n\n%VERSION%\n1:${i}-1\n\n"
+        for k in 0..6 { body.push(parts[(k + turn) % 6]) }
+        put(mut tar, '5', "${p.name[..std.num.min(p.name.len(), 80)]}/", "")
+        put_desc(mut tar, "${p.name}-1:$i-1", body, mut random)
+    }
+    tar.resize(tar.len() + 1024, 0)
+    (move tar, move all)
+}
+
+/// Whether package `i` of the index is `p`, in every field.
+priv fn holds(d: [u8], at: u64, p: Pack) -> bool {
+    std.text.from_utf8_lossy(field(d, at, NAME)) == p.name && std.text.from_utf8_lossy(field(d, at, DESC)) == p.description
+        && lines_of(field(d, at, GROUPS)) == p.groups && lines_of(field(d, at, PROVIDES)) == p.provides && lines_of(field(d, at, DEPENDS)) == p.depends
+        && number_at(d, at, ISIZE) == p.size
+}
+
+test "every package of a database is found again, with everything it said" (seed: u64, mut random: std.Tape) {
+    let (tar, all) = draw_database(mut random)
+    let d = build(tar, STAMP)?
+    assert is_current(d, STAMP) && is_whole(d) && count(d) == all.len()
+    for p in all {
+        let .Some(at) = find(d, p.name) else { std.r#test.fail_msg("${p.name} is missing"); return }
+        assert holds(d, at, p)
+    }
+    for absent in ["", "p", "zzz", "p0x"] { assert find(d, absent).is_some() == all.any({ p => p.name == absent }) }
+    let grouped: Vec<str> = [std.text.from_utf8_lossy(field(d, i, NAME)) for i in listed(d, GROUPED)]
+    let providing: Vec<str> = [std.text.from_utf8_lossy(field(d, i, NAME)) for i in listed(d, PROVIDING)]
+    for p in all { assert grouped.contains(p.name) == (p.groups.len() > 0) && providing.contains(p.name) == (p.provides.len() > 0) }
+}
+
+test "a search finds exactly the packages that say the word, in any case" (seed: u64, mut random: std.Tape) {
+    let (tar, all) = draw_database(mut random)
+    let d = build(tar, STAMP)?
+    let words: [str; 14] = ["tool", "TOOL", "Éditeur", "éditeur", "STRASSE", "straße", "日本", "Virtual", "lib", "so.6", "-git", "über", "ÜBER", "web b"]
+    let word = std.text.lower(words[random.pick(14)])
+    let expected: Vec<str> = []
+    for p in all {
+        let texts: Vec<str> = [p.name.clone(), p.description.clone()]
+        texts.append_cloned(p.groups)
+        for x in p.provides { texts.push(argghh.dep.parse(x).name.clone()) }
+        if texts.any({ t => std.text.lower(t).contains(word) }) { expected.push(p.name.clone()) }
+    }
+    let found: Vec<str> = [std.text.from_utf8_lossy(field(d, i, NAME)) for i in search_literal(d, word)]
+    expected.sort()
+    found.sort()
+    assert found == expected
+}
+
+test "a database that is cut off is refused or has only whole packages" (seed: u64, mut random: std.Tape) {
+    let (tar, all) = draw_database(mut random)
+    tar.truncate(random.pick(tar.len() + 1))
+    let d = build(tar, STAMP) catch { Malformed { .. } => return }
+    for i in 0..count(d) { assert all.any({ p => holds(d, i, p) }) }
+}
+
+/// Reads an index in every way the program does.
+priv fn read_all(d: [u8]) {
+    for i in 0..count(d) {
+        for f in 0..FIELD_COUNT { let _ = lines_of(field(d, i, f)) }
+        for n in 0..NUMBER_COUNT { let _ = number_at(d, i, n) }
+    }
+    let _ = find(d, "acl")
+    let _ = search_literal(d, "a")
+    for list in [GROUPED, PROVIDING] { for i in listed(d, list) { assert i < count(d) } }
+}
+
+test "a damaged database is refused or safe to read" (seed: u64, mut random: std.Tape) { read_damaged(mut random) }
+
+/// The same with the real compiler's code, which `--guard` and `--asan` can watch.
+test "a damaged database in native code" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.Stdio.Null } { read_damaged(mut random) }
+}
+
+priv fn read_damaged(mut random: std.Tape) {
+    let (whole, _) = draw_database(mut random)
+    let tar = argghh.fuzz.damaged(mut random, whole, "% %NAME% \n\n %SIZE% 99999999999999999999999 77777777777 path= 5 \u{0}")
+    let built = build(tar, STAMP) catch { Malformed { .. } => return }
+    assert is_current(built, STAMP) && is_whole(built)
+    read_all(built)
+}
+
+test "a changed byte in an index is noticed, and never crashes a reader" (seed: u64, mut random: std.Tape) {
+    let (tar, _) = draw_database(mut random)
+    let index = build(tar, STAMP)?
+    index.put_u64_le(BOOT, 7)
+    assert is_whole(index) && boot_of(index) == 7
+    for _ in 0..random.pick(4) + 1 { {
+        let at = random.pick(index.len() - 8)
+        if at >= BOOT { at += 8 }
+        index.set(at, index.byte(at) ^ (random.pick(255) + 1).to_u8())
+        if is_whole(index) { return }
+    } }
+    if is_current(index, STAMP) { read_all(index) }
+    assert !is_current(index.view_of()[..random.pick(index.len())], STAMP)
+}

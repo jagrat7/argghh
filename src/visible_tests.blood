@@ -1,0 +1,21 @@
+namespace argghh.term
+
+test "text from outside can't move the cursor, hide or reverse anything" (seed: u64, mut random: std.Tape) {
+    let text = "${random.utf8(20)}\u{1b}[2K\r\u{202e}é\t${random.utf8(20)}"
+    let shown = visible(text)
+    for c in shown.chars() { assert c == '\n' || c == '\t' || (c >= ' ' && c < 127) || (c >= 160 && !is_trick(c)) }
+    assert visible(shown) == shown && shown.contains("^[[2K^M<U+202E>é\t")
+}
+
+test "a diff keeps its text, and its lines get the colors Git gives them" (seed: u64, mut random: std.Tape) {
+    // Every line with the color it should have, for lines inside a hunk.
+    let lines: [(str, str); 6] = [("+new", "32"), ("-old", "31"), ("--- gone", "31"), ("+++ more", "32"), (" same", ""), ("@@ -1 +1 @@", "36")]
+    let plain = "diff --git a/x a/x\n--- a/x\n+++ a/x\n@@ -1 +1 @@"
+    let expected = "\u{1b}[1mdiff --git a/x a/x\u{1b}[0m\n\u{1b}[1m--- a/x\u{1b}[0m\n\u{1b}[1m+++ a/x\u{1b}[0m\n\u{1b}[36m@@ -1 +1 @@\u{1b}[0m"
+    for _ in 0..random.pick(8) {
+        let x = lines[random.pick(6)].clone()
+        plain.push("\n${x.0}")
+        expected.push(if x.1 == "" { "\n${x.0}" } else { "\n\u{1b}[${x.1}m${x.0}\u{1b}[0m" })
+    }
+    assert Out { color: true }.painted(plain) == expected && Out {}.painted(plain) == plain
+}

@@ -1,0 +1,55 @@
+namespace argghh.score
+
+priv fn draw_text(mut random: std.Tape, letters: str, most: u64) -> str {
+    let out = ""
+    for _ in 0..random.pick(most + 1) {
+        let i = random.pick(letters.len())
+        out.push(letters[i..i + 1])
+    }
+    out
+}
+
+/// Jaro-Winkler written the long way, to compare with.
+priv fn plain_matches(a: Vec<str>, b: Vec<str>, reach: u64) -> Vec<str> {
+    let left = b.clone()
+    let common: Vec<str> = []
+    for i in 0..a.len() {
+        for j in (if i > reach { i - reach } else { 0 })..std.num.min(i + reach + 1, b.len()) {
+            if left[j] == a[i] {
+                common.push(a[i].clone())
+                left[j] = ""
+                break
+            }
+        }
+    }
+    common
+}
+
+priv fn plain_similarity(a: str, b: str) -> f64 {
+    let x: Vec<str> = [std.text.from_scalar(c) for c in a.chars()]
+    let y: Vec<str> = [std.text.from_scalar(c) for c in b.chars()]
+    let start: u64 = 0
+    while start < 4 && start < x.len() && start < y.len() && x[start] == y[start] { start += 1 }
+    let jaro: f64 = if x.len() == 0 && y.len() == 0 { 1.0 } else { 0.0 }
+    let reach = std.num.max(x.len(), y.len()) / 2
+    let p = plain_matches(x, y, reach)
+    let q = plain_matches(y, x, reach)
+    if p.len() > 0 && q.len() > 0 {
+        let swapped: u64 = 0
+        for i in 0..std.num.min(p.len(), q.len()) { if p[i] != q[i] { swapped += 1 } }
+        let hits = p.len().to_f64()
+        jaro = (hits / x.len().to_f64() + q.len().to_f64() / y.len().to_f64() + (p.len() - swapped / 2).to_f64() / hits) / 3.0
+    }
+    jaro + 0.1 * start.to_f64() * (1.0 - jaro)
+}
+
+test "the quick score is the plain one to the last bit" (seed: u64, mut random: std.Tape) {
+    let words: Vec<str> = []
+    for _ in 0..6 {
+        let word = draw_text(mut random, "aabcde -", 14)
+        if random.pick(4) == 0 { word.push("é日") }
+        words.push(word)
+    }
+    let rank = ranker(words[0])
+    for w in words { assert rank.similarity(w) == plain_similarity(w, words[0]) }
+}

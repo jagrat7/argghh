@@ -1,0 +1,118 @@
+/// Everything argh reads from outside, given damaged input: no parser may trap, hang or hand on an unsafe name.
+namespace argghh.fuzz
+
+/// `whole` with a few random edits: bytes changed, pieces cut, repeated or moved, and tokens that parsers care about put in.
+pub fn damaged(mut random: std.Tape, whole: [u8], tokens: str) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(whole)
+    let words = tokens.split(" ")
+    for _ in 0..random.pick(6) {
+        let at = random.pick(d.len() + 1)
+        let upto = std.num.min(d.len(), at + random.pick(24))
+        let word = words[random.pick(words.len())].clone()
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(d.view_of()[..at])
+        match random.pick(6) {
+            0 => next.push_byte(random.pick(256).to_u8()),
+            1 => at = upto,
+            2 => next.push_bytes(d.view_of()[at..upto]),
+            3 => next.push_str(word),
+            4 => {
+                next.push_str(word)
+                at = upto
+            },
+            _ => at = d.len(),
+        }
+        next.push_bytes(d.view_of()[at..])
+        d = move next
+    }
+    d
+}
+
+pub fn damaged_text(mut random: std.Tape, whole: str, tokens: str) -> str { std.text.from_utf8_lossy(damaged(mut random, whole, tokens)) }
+
+test "damaged AUR replies" (seed: u64, mut random: std.Tape) {
+    let reply = argghh.net.Reply { status: 200 }
+    let text = "{\"version\":5,\"type\":\"multiinfo\",\"resultcount\":1,\"results\":[{\"ID\":1,\"Name\":\"yay\",\"PackageBase\":\"yay\",\"Version\":\"12-1\",\"NumVotes\":3,\"Popularity\":1.5,\"OutOfDate\":null,\"LastModified\":1700000000,\"Depends\":[\"pacman>6\",\"git\"],\"License\":[\"GPL\"]}]}"
+    reply.body.push_bytes(damaged(mut random, text, "é \\u00e9 [[[[ { null \"error\" ../up --x -1 1e999 \\u0000 \\ud800 , : } ]"))
+    let found = argghh.aur.parse(reply) catch { argghh.aur.Failed { .. } => [] }
+    for p in found { assert argghh.dep.is_safe_name(p.name) && argghh.dep.is_safe_name(p.base) }
+}
+
+test "damaged settings" (seed: u64, mut random: std.Tape) {
+    let c = argghh.config.Config.defaults()
+    let values = ["true", "\"yes\"", "\"\"", "3", "-1", "1.5", "null", "[1]", "\"150\""]
+    let text = damaged_text(mut random, "{\"bottomup\": ${values[random.pick(9)]}, \"maxconcurrentdownloads\": ${values[random.pick(9)]}, \"pager\": ${values[random.pick(9)]}, \"editor\": \"vi\", \"devel\": true, \"requestsplitn\": 150, \"sortby\": \"votes\"}", "é \" yes null [[[[ { -1 1e999 99999999999999999999 \\ud800 , :")
+    c.read_json(text) catch { std.json.Bad { .. } => return }
+    let again = argghh.config.Config.defaults()
+    again.read_json(c.to_json())?
+    for s in argghh.config.SETTINGS {
+        match s.kind {
+            .Flag => assert again.on(s.key) == c.on(s.key),
+            .Number => assert again.number(s.key) == c.number(s.key),
+            _ => assert again.text(s.key) == c.text(s.key),
+        }
+    }
+}
+
+test "any variables in settings" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/é")
+        let c = argghh.config.Config.defaults()
+        c.set("editor", damaged_text(mut random, "~/$$HOME/$${HOME}/x", "é ~/ $$ $${ } $$é $${é} $${HOMEé} $$$$"))
+        c.expand()
+        assert argghh.config.expand_env("a$${HOME}b$${HOMEé}") == "a/home/éb/home/éé}"
+    }
+}
+
+test "any command line" (seed: u64, mut random: std.Tape) {
+    let words = "--yes --mflags --mflags=a,b --builddir -y -b/S/é version - -S -Syu -Ss - -- --- -= --= --config --config= --ignore a,,b , -b -bx install remove update search --yes -yy --aur a/b é -é --é= list build ./x -h --help help".split(" ")
+    let line: Vec<str> = []
+    for _ in 0..random.pick(6) { line.push(words[random.pick(words.len())].clone()) }
+    if random.bool() { line.push(random.utf8(8)) }
+    let a = argghh.args.parse(line) catch {
+        argghh.args.Failure { message } => {
+            assert message != ""
+            return
+        }
+    }
+    let c = argghh.config.Config.defaults()
+    c.take_options(mut a)
+    assert !a.has("yes") && (a.op != "" || a.has("h help"))
+}
+
+test "damaged pacman.conf" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let text = "[options]\nDBPath = /db\nIgnorePkg = a b*\nArchitecture = auto\nColor\n[core]\nUsage = Sync Search\nInclude = /etc/mirrors\n[extra]\nInclude = /etc/*.conf\n"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write_atomic("/etc/mirrors", "Server = x\n")?
+        std.sys.Fs.write_atomic("/etc/pacman.conf", damaged_text(mut random, text, "[ ] [] é* Include=é*.conf Include=[é]? Include=/e*/m[a-z]* [!a] = Include\t=\t* ?* /etc/* /etc/pacman.conf # / \n[options]\n"))?
+        let conf = argghh.pacconf.load("/etc/pacman.conf") catch { argghh.pacconf.Unreadable { .. } => return }
+        assert conf.db_path.ends_with("/") && conf.architectures.len() < 1000
+    }
+}
+
+test "any versions, globs and dependencies" (seed: u64, mut random: std.Tape) {
+    let a = random.utf8(12)
+    let b = damaged_text(mut random, a, "* [ [! [a-é] ]é ? : - ~ >= 0 é")
+    assert argghh.vercmp.compare(a, b) == 0 - argghh.vercmp.compare(b, a)
+    let _ = argghh.pacconf.glob_matches(b, a)
+    assert argghh.pacconf.glob_matches("*", a) && argghh.dep.parse(b).show().len() <= b.len()
+}
+
+test "any time in a reply can be shown" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let when = if random.bool() { random.draw<i64>() } else { random.int_span(-99_999_999_999, 999_999_999_999) }
+    let utc = time.TimeZone.utc()
+    assert argghh.clock.day(when, utc).len() >= 7 && argghh.clock.full(when, utc) != "" && argghh.clock.format("%c %s", when, utc) != ""
+    assert argghh.term.Out {}.age(when, 1_700_000_000).len() < 30
+}
+
+test "deeply nested JSON is refused, not followed" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let open = ["[", "{\"a\":", "[{\"a\":"][random.pick(3)].clone()
+    let read: Option<std.json.Value> = try std.json.Value.parse(std.text.repeat(open, random.pick(300_000) + 2000))
+    assert !read.is_some()
+}

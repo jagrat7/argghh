@@ -1,0 +1,13 @@
+Package {
+    name: "argghh"
+    version: "0.1.0"
+    src: "src"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "memfd_create", "fdopen", "fwrite", "fflush", "open", "dup2", "close", "fclose", "memcpy", "setlocale", "regcomp", "regexec", "regfree", "@indirect"]
+    }
+    deps: [
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "lua", source: .Blood }
+    ]
+}

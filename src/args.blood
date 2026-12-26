@@ -1,0 +1,213 @@
+namespace argghh.args
+
+pub struct Failure { message: str }
+
+pub struct Opt {
+    name: str
+    values: Vec<str>
+}
+
+pub struct Args {
+    op: str = ""
+    /// The plain-word command this came from, such as `install`. Empty for pacman's flags.
+    command: str = ""
+    options: Vec<Opt> = []
+    targets: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Any, Aur, Repo }
+
+pub fn Mode.has_aur(m: Mode) -> bool { m != .Repo }
+
+pub fn Mode.has_repo(m: Mode) -> bool { m != .Aur }
+
+const OPERATIONS: str = " D database F files Q query R remove S sync T deptest U upgrade V version B build G getpkgbuild P show W web Y yay argh "
+
+const GLOBALS: str = " b dbpath r root v verbose arch cachedir color config debug gpgdir hookdir logfile noconfirm confirm "
+
+const WITH_VALUE: str = " dbpath b root r sysroot config ignore assume-installed overwrite ask cachedir hookdir logfile ignoregroup arch print-format gpgdir color aururl aurrpcurl mflags gpgflags gitflags builddir editor editorflags makepkg makepkgconf pacman git gpg sudo sudoflags requestsplitn answerclean answerdiff answeredit answerupgrade completioninterval sortby searchby review "
+
+const OPTIONS: str = " - -- ask h help disable-download-timeout sysroot d nodeps assume-installed dbonly noprogressbar numberupgrades noscriptlet p print print-format asdeps asexplicit ignore ignoregroup needed overwrite f force c changelog deps e explicit g groups i info k check l list m foreign n native o owns file q quiet s search t unrequired u upgrades cascade nosave recursive unneeded clean sysupgrade w downloadonly y refresh x regex machinereadable disable-sandbox aururl aurrpcurl save afterclean cleanafter keepsrc devel topdown bottomup completioninterval sortby searchby redownload redownloadall noredownload rebuild rebuildall rebuildtree norebuild batchinstall answerclean noanswerclean answerdiff noanswerdiff answeredit noansweredit answerupgrade noanswerupgrade gpgflags mflags gitflags builddir editor editorflags makepkg makepkgconf nomakepkgconf pacman git gpg sudo sudoflags requestsplitn sudoloop provides pgpfetch cleanmenu diffmenu editmenu useask combinedupgrade a aur N repo removemake noremovemake askremovemake askyesremovemake complete stats news gendb currentconfig defaultconfig singlelineresults doublelineresults separatesources unvote vote install review "
+
+/// Options that take a list separated by commas. Every other value may contain commas.
+const LISTS: str = " ignore ignoregroup "
+
+priv fn listed(table: str, word: str) -> bool { !word.contains(" ") && table.contains(" $word ") }
+
+pub fn is_operation(word: str) -> bool { listed(OPERATIONS, word) }
+
+pub fn is_global(word: str) -> bool { listed(GLOBALS, word) }
+
+pub fn takes_value(word: str) -> bool { listed(WITH_VALUE, word) }
+
+pub fn Args.has(a: Args, names: str) -> bool {
+    for o in a.options { if listed(" $names ", o.name) { return true } }
+    false
+}
+
+/// Whether the first of `names` that was given was given at least twice.
+pub fn Args.twice(a: Args, names: str) -> bool {
+    for o in a.options { if listed(" $names ", o.name) { return o.values.len() >= 2 } }
+    false
+}
+
+pub fn Args.values(a: Args, names: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for o in a.options { if listed(" $names ", o.name) { found.append_cloned(o.values) } }
+    found
+}
+
+/// The value that counts, which is the last one given.
+pub fn Args.last(a: Args, names: str) -> Option<str> {
+    let all = a.values(names)
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+pub fn Args.is(a: Args, ops: str) -> bool { a.op != "" && listed(" $ops ", a.op) }
+
+pub fn Args.remove(mut a: Args, names: str) { a.options.retain({ o => !listed(" $names ", o.name) }) }
+
+pub fn Args.globals(a: Args) -> Args {
+    let kept: Vec<Opt> = []
+    for o in a.options { if is_global(o.name) { kept.push(o.clone()) } }
+    Args { options: move kept }
+}
+
+pub fn Args.add(mut a: Args, name: str, value: str) fails { Failure } {
+    if is_operation(name) {
+        if a.op != "" { fail Failure { message: "only one operation may be used at a time" } }
+        a.op = name.clone()
+        return
+    }
+    if !is_global(name) && !listed(OPTIONS, name) { fail Failure { message: "invalid option '$name'" } }
+    let values: Vec<str> = if listed(LISTS, name) { [part.clone() for part in value.split(",")] } else { [value.clone()] }
+    for o in mut a.options {
+        if o.name == name {
+            o.values.append_cloned(values)
+            return
+        }
+    }
+    a.options.push(Opt { name: name.clone(), values: move values })
+}
+
+priv fn dashed(name: str) -> str { if name.len() > 1 { "--$name" } else { "-$name" } }
+
+priv fn Args.format(a: Args, globals: bool, mut out: Vec<str>) {
+    for o in a.options {
+        if is_global(o.name) != globals || o.name == "--" { continue }
+        for value in o.values {
+            out.push(dashed(o.name))
+            if takes_value(o.name) { out.push(value.clone()) }
+        }
+    }
+}
+
+/// The options in the order pacman should get them: global ones, the operation, then the rest.
+pub fn Args.for_pacman(a: Args) -> Vec<str> {
+    let out: Vec<str> = []
+    a.format(true, mut out)
+    if a.op != "" { out.push(dashed(a.op)) }
+    a.format(false, mut out)
+    out
+}
+
+pub fn Args.needs_root(a: Args, mode: Mode) -> bool {
+    if a.has("h help") { return false }
+    if a.is("D database") { return !a.has("k check") }
+    if a.is("F files") { return a.has("y refresh") }
+    if a.is("Q query") { return a.has("k check") }
+    if a.is("R remove") { return !a.has("p print print-format") }
+    if a.is("S sync") {
+        if a.has("y refresh") { return true }
+        if a.has("p print print-format s search l list g groups i info") { return false }
+        return !(a.has("c clean") && mode == .Aur)
+    }
+    a.is("U upgrade")
+}
+
+priv fn given(word: str, next: Option<str>) -> str fails { Failure } {
+    let .Some(value) = next else { fail Failure { message: "'$word' needs a value" } }
+    value.clone()
+}
+
+priv fn Args.parse_short(mut a: Args, word: str, next: Option<str>) -> bool fails { Failure } {
+    if word == "-" {
+        a.add("-", "")?
+        return false
+    }
+    let chars: Vec<str> = []
+    for c in word[1..].chars() { chars.push(std.text.from_scalar(c)) }
+    let at: u64 = 1
+    for name in chars {
+        at += name.len()
+        if takes_value(name) {
+            let rest = at < word.len()
+            a.add(name, if rest { word[at..].clone() } else { given("-$name", next)? })?
+            return !rest
+        }
+        a.add(name, "")?
+    }
+    false
+}
+
+priv fn Args.parse_long(mut a: Args, word: str, next: Option<str>) -> bool fails { Failure } {
+    if word == "--" {
+        a.add("--", "")?
+        return false
+    }
+    let body = word[2..].clone()
+    let eq = body.find("=") catch { NotFound { .. } => body.len() }
+    if eq < body.len() {
+        a.add(body[..eq].clone(), body[eq + 1..].clone())?
+        return false
+    }
+    if body == "yes" { body = "noconfirm" }
+    let used = takes_value(body)
+    a.add(body, if used { given(word, next)? } else { "" })?
+    used
+}
+
+/// Parses command-line words. No operation means `-Syu`, or `-Y` when there are targets.
+pub fn parse(given: Vec<str>) -> Args fails { Failure } {
+    let a = Args {}
+    let words = given.clone()
+    if argghh.commands.translate(given)? is .Some(found) {
+        a.command = found.0.clone()
+        words = found.1.clone()
+    }
+    let skip = false
+    for i in 0..words.len() {
+        if skip {
+            skip = false
+            continue
+        }
+        let word = words[i].clone()
+        let next = words.get_cloned(i + 1)
+        if a.has("--") {
+            a.targets.push(move word)
+        } else if word.starts_with("--") {
+            skip = a.parse_long(word, next)?
+        } else if word.starts_with("-") {
+            skip = a.parse_short(word, next)?
+        } else {
+            a.targets.push(move word)
+        }
+    }
+    if a.op == "" && !a.has("h help") {
+        // Without an operation, `-y` means yes, as it does after a command. Next to pacman's other letters it keeps its meaning.
+        if a.has("y") && !a.options.any({ o => o.name.len() == 1 && !listed(" y a N - ", o.name) }) {
+            a.remove("y")
+            a.add("noconfirm", "")?
+        }
+        if a.targets.len() > 0 {
+            a.op = "Y"
+        } else {
+            if a.has("c clean") {
+                fail Failure { message: "the clean command requires an operation to be specified\ndid you mean argh clean (old downloads) or argh autoremove (dependencies nothing needs)?" }
+            }
+            let _ = a.parse_short("-Syu", .None)?
+        }
+    }
+    a
+}

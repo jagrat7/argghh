@@ -1,0 +1,112 @@
+namespace argghh.vercmp
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// Segment comparison as done by libalpm's `rpmvercmp`.
+priv fn compare_segments(a: [u8], b: [u8]) -> i64 {
+    if compare_bytes(a, b) == 0 { return 0 }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let sep_a = i
+        let sep_b = j
+        while i < a.len() && !is_alnum(a[i]) { i += 1 }
+        while j < b.len() && !is_alnum(b[j]) { j += 1 }
+        if i >= a.len() || j >= b.len() { break }
+        if i - sep_a != j - sep_b { return if i - sep_a < j - sep_b { -1 } else { 1 } }
+        let start_a = i
+        let start_b = j
+        let numeric = is_digit(a[i])
+        if numeric {
+            while i < a.len() && is_digit(a[i]) { i += 1 }
+            while j < b.len() && is_digit(b[j]) { j += 1 }
+        } else {
+            while i < a.len() && is_alpha(a[i]) { i += 1 }
+            while j < b.len() && is_alpha(b[j]) { j += 1 }
+        }
+        if j == start_b { return if numeric { 1 } else { -1 } }
+        let seg_a = start_a
+        let seg_b = start_b
+        if numeric {
+            while seg_a < i && a[seg_a] == '0' { seg_a += 1 }
+            while seg_b < j && b[seg_b] == '0' { seg_b += 1 }
+            if i - seg_a != j - seg_b { return if i - seg_a > j - seg_b { 1 } else { -1 } }
+        }
+        let order = compare_bytes(a[seg_a..i], b[seg_b..j])
+        if order != 0 { return order }
+    }
+    let left_a = i < a.len()
+    let left_b = j < b.len()
+    if !left_a && !left_b { return 0 }
+    if (!left_a && !is_alpha(b[j])) || (left_a && is_alpha(a[i])) { -1 } else { 1 }
+}
+
+@derive(Copy)
+priv struct Parts {
+    epoch_end: u64
+    version_start: u64
+    version_end: u64
+    release_start: u64
+    has_release: bool
+}
+
+priv fn split(v: [u8]) -> Parts {
+    let digits: u64 = 0
+    while digits < v.len() && is_digit(v[digits]) { digits += 1 }
+    let has_epoch = digits < v.len() && v[digits] == ':'
+    let start = if has_epoch { digits + 1 } else { 0 }
+    let dash = v.len()
+    let at = v.len()
+    while at > digits {
+        at -= 1
+        if v[at] == '-' {
+            dash = at
+            break
+        }
+    }
+    let has_release = dash < v.len()
+    Parts {
+        epoch_end: if has_epoch { digits } else { 0 },
+        version_start: start,
+        version_end: dash,
+        release_start: if has_release { dash + 1 } else { v.len() },
+        has_release,
+    }
+}
+
+priv fn epoch(v: [u8], p: Parts) -> [u8] from { v } { v[0..p.epoch_end] }
+
+/// Below zero when `a` is older than `b`, zero when equal, above zero when newer.
+pub fn compare(a: str, b: str) -> i64 {
+    if a == b { return 0 }
+    let x: [u8] = a
+    let y: [u8] = b
+    let p = split(x)
+    let q = split(y)
+    let zero: [u8; 1] = b"0"
+    let order = if p.epoch_end == 0 && q.epoch_end == 0 {
+        0
+    } else if p.epoch_end == 0 {
+        compare_segments(zero, epoch(y, q))
+    } else if q.epoch_end == 0 {
+        compare_segments(epoch(x, p), zero)
+    } else {
+        compare_segments(epoch(x, p), epoch(y, q))
+    }
+    if order != 0 { return order }
+    let by_version = compare_segments(x[p.version_start..p.version_end], y[q.version_start..q.version_end])
+    if by_version != 0 || !p.has_release || !q.has_release { return by_version }
+    compare_segments(x[p.release_start..], y[q.release_start..])
+}

@@ -1,0 +1,208 @@
+namespace argghh.aur
+
+pub struct Pkg {
+    id: i64 = 0
+    name: str = ""
+    base_id: i64 = 0
+    base: str = ""
+    version: str = ""
+    description: str = ""
+    url: str = ""
+    votes: i64 = 0
+    popularity: f64 = 0.0
+    out_of_date: i64 = 0
+    maintainer: str = ""
+    first_submitted: i64 = 0
+    last_modified: i64 = 0
+    url_path: str = ""
+    depends: Vec<str> = []
+    make_depends: Vec<str> = []
+    check_depends: Vec<str> = []
+    conflicts: Vec<str> = []
+    provides: Vec<str> = []
+    replaces: Vec<str> = []
+    opt_depends: Vec<str> = []
+    groups: Vec<str> = []
+    license: Vec<str> = []
+    keywords: Vec<str> = []
+}
+
+pub struct Failed { reason: str }
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    argghh.term.visible(x.as_str() ?? "")
+}
+
+priv fn integer(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    x.as_i64() ?? 0
+}
+
+priv fn list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    for i in 0..x.len() { if x.at_view(i) is .Some(item) { if item.as_str() is .Some(s) { out.push(argghh.term.visible(s)) } } }
+    out
+}
+
+priv fn package(v: std.json.Value) -> Pkg {
+    let popularity: f64 = 0.0
+    if v.get_view("Popularity") is .Some(p) { popularity = p.as_f64() ?? 0.0 }
+    Pkg {
+        id: integer(v, "ID"),
+        name: text(v, "Name"),
+        base_id: integer(v, "PackageBaseID"),
+        base: text(v, "PackageBase"),
+        version: text(v, "Version"),
+        description: text(v, "Description"),
+        url: text(v, "URL"),
+        votes: integer(v, "NumVotes"),
+        popularity,
+        out_of_date: integer(v, "OutOfDate"),
+        maintainer: text(v, "Maintainer"),
+        first_submitted: integer(v, "FirstSubmitted"),
+        last_modified: integer(v, "LastModified"),
+        url_path: text(v, "URLPath"),
+        depends: list(v, "Depends"),
+        make_depends: list(v, "MakeDepends"),
+        check_depends: list(v, "CheckDepends"),
+        conflicts: list(v, "Conflicts"),
+        provides: list(v, "Provides"),
+        replaces: list(v, "Replaces"),
+        opt_depends: list(v, "OptDepends"),
+        groups: list(v, "Groups"),
+        license: list(v, "License"),
+        keywords: list(v, "Keywords"),
+    }
+}
+
+pub fn parse(reply: argghh.net.Reply) -> Vec<Pkg> fails { Failed } {
+    if argghh.net.failed(reply) { fail Failed { reason: reply.problem() } }
+    let doc = std.json.Value.parse_bytes(reply.body) catch { _ => fail Failed { reason: "the AUR sent a reply that is not JSON" } }
+    let problem = text(doc, "error")
+    if problem != "" { fail Failed { reason: problem } }
+    let out: Vec<Pkg> = []
+    let .Some(results) = doc.get_view("results") else { return out }
+    for i in 0..results.len() { if results.at_view(i) is .Some(v) { out.push(package(v)) } }
+    for p in out {
+        if !argghh.dep.is_safe_name(p.name) || !argghh.dep.is_safe_name(p.base) {
+            fail Failed { reason: "the AUR sent a package with an invalid name: ${std.json.encode(p.name)} from ${std.json.encode(p.base)}" }
+        }
+    }
+    out
+}
+
+/// Where the AUR is and how to ask it. Holds no connection, so a task can take its own copy.
+pub struct Client {
+    rpc: str
+    batch: u64
+    proxy: str
+}
+
+pub const AGENT: str = "argghh/0.1.0"
+
+pub fn Client.connect(c: Client) -> argghh.net.Session needs { argghh.net.C, argghh.net.Curl } { argghh.net.open(AGENT, c.proxy) }
+
+priv fn Client.info_requests(c: Client, names: Vec<str>) -> Vec<argghh.net.Request> {
+    let out: Vec<argghh.net.Request> = []
+    for i in 0..names.len() {
+        if i % c.batch == 0 { out.push(argghh.net.Request { url: "${c.rpc}v=5&type=info" }) }
+        let last = out.len() - 1
+        out[last].url.push("&arg%5B%5D=${argghh.net.encode(names[i])}")
+    }
+    out
+}
+
+priv fn parse_all(replies: Vec<argghh.net.Reply>) -> Vec<Pkg> fails { Failed } {
+    let found: Vec<Pkg> = []
+    for reply in replies { found.append_move(parse(reply)?) }
+    found
+}
+
+/// Packages with exactly these names. Names the AUR doesn't have are left out.
+pub fn Client.info(c: Client, names: Vec<str>) -> Vec<Pkg> needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    if names.len() == 0 { return [] }
+    let session = c.connect()
+    let found: Result<Vec<Pkg>, Failed> = try c.info_over(mut session, names, { _ => true })
+    session.close()
+    found?
+}
+
+/// `info` over an open connection. `meanwhile` is what `Session.fetch` calls.
+pub fn Client.info_over(c: Client, mut session: argghh.net.Session, names: Vec<str>, meanwhile: (mut argghh.net.Session) -> bool) -> Vec<Pkg> needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    if names.len() == 0 { return [] }
+    parse_all(session.fetch(c.info_requests(names), meanwhile))?
+}
+
+/// What the AUR has said so far in this run, and the connection to ask it more over.
+pub struct Lookup {
+    client: Client
+    session: argghh.net.Session = argghh.net.Session {}
+    known: Map<str, Pkg> = Map.new()
+    asked: Set<str> = Set.new()
+    /// Names of the packages that provide something.
+    providers: Map<str, Vec<str>> = Map.new()
+}
+
+pub fn Client.lookup(c: Client) -> Lookup needs { argghh.net.C, argghh.net.Curl } { Lookup { client: c.clone(), session: c.connect() } }
+
+/// Opens the connection, when there is none yet.
+priv fn Lookup.connect(mut l: Lookup) needs { argghh.net.C, argghh.net.Curl } { if l.session.library == 0 { l.session = l.client.connect() } }
+
+/// Asks about the names that haven't been asked about yet, all in one go. Names count as asked once an answer came.
+pub fn Lookup.learn(mut l: Lookup, names: Vec<str>, meanwhile: (mut argghh.net.Session) -> bool) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let seen: Set<str> = Set.new()
+    let fresh = l.unasked(names)
+    fresh.retain({ n => seen.insert(n.clone()) })
+    if fresh.len() > 0 { l.connect() }
+    let found = l.client.info_over(mut l.session, fresh, meanwhile)?
+    for n in fresh { let _ = l.asked.insert(n.clone()) }
+    for p in found { l.known.insert(p.name.clone(), p.clone()) }
+}
+
+/// Finds what provides each of these, with the details of every candidate. Two rounds, however many there are.
+pub fn Lookup.learn_providers(mut l: Lookup, given: Vec<str>) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let fresh: Vec<str> = [g.clone() for g in given if !l.providers.contains(g)]
+    if fresh.len() == 0 { return }
+    l.connect()
+    let replies = l.session.fetch([l.client.search_request(g, "provides") for g in fresh], { _ => true })
+    let all: Vec<str> = []
+    for i in 0..fresh.len() {
+        let names: Vec<str> = [p.name.clone() for p in parse(replies[i])?]
+        all.append_cloned(names)
+        l.providers.insert(fresh[i].clone(), move names)
+    }
+    l.learn(all, { _ => true })?
+}
+
+/// `learn` for a task of its own, over a new connection. Stops early once `unwanted` is set.
+pub fn learn_apart(c: Client, names: Vec<str>, unwanted: std.sync.Atomic<bool>) -> (Lookup, Result<(), Failed>) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } {
+    let l = if names.len() == 0 { Lookup { client: c.clone() } } else { c.lookup() }
+    let done: Result<(), Failed> = try l.learn(names, { _ => !unwanted.load(.Relaxed) })
+    (move l, move done)
+}
+
+/// Takes over what a task learned, and its connection unless this one has been used already.
+pub fn Lookup.absorb(mut l: Lookup, move other: Lookup) {
+    if l.asked.len() == 0 && other.session.library != 0 { l.session = std.mem.replace(mut other.session, argghh.net.Session {}) }
+    for n in other.asked.items_view() { let _ = l.asked.insert(n.clone()) }
+    for p in other.known.values_view() { l.known.insert(p.name.clone(), p.clone()) }
+}
+
+pub fn Lookup.unasked(l: Lookup, names: Vec<str>) -> Vec<str> { [n.clone() for n in names if !l.asked.contains(n)] }
+
+pub fn Client.search(c: Client, term: str, by: str) -> Vec<Pkg> needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let session = c.connect()
+    let found: Result<Vec<Pkg>, Failed> = try c.search_over(mut session, term, by)
+    session.close()
+    found?
+}
+
+pub fn Client.search_over(c: Client, mut session: argghh.net.Session, term: str, by: str) -> Vec<Pkg> needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    parse_all(session.fetch([c.search_request(term, by)], { _ => true }))?
+}
+
+priv fn Client.search_request(c: Client, term: str, by: str) -> argghh.net.Request {
+    argghh.net.Request { url: "${c.rpc}v=5&type=search&by=${argghh.net.encode(by)}&arg=${argghh.net.encode(term)}" }
+}

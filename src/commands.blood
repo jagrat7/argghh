@@ -1,0 +1,153 @@
+/// Plain-word commands: `argh install firefox` instead of `argh -S firefox`.
+namespace argghh.commands
+
+pub struct Command {
+    /// The command and its other names.
+    names: str
+    /// The operation it stands for, in pacman's flags.
+    flags: str
+    /// The same with `--all`, when there is such a thing.
+    all: str = ""
+    /// What has to follow it. Empty when nothing has to.
+    needs: str = ""
+    what: str
+    options: str = ""
+}
+
+/// In the order `argh help` lists them.
+pub fn list() -> Vec<Command> {
+    [
+        Command { names: "install add i get", flags: "-S", needs: "<package>", what: "Install a package, or a .pkg.tar.zst file", options: "    --needed         Skip packages that are already up to date\n    --rebuild        Build an AUR package again\n    --asdeps         Mark it as a dependency\n    --downloadonly   Download it, but don't install it\n" },
+        Command { names: "remove uninstall rm delete del erase", flags: "-Rs", needs: "<package>", what: "Remove a package, and dependencies nothing else needs", options: "    --nosave         Delete its system settings files too\n    --cascade        Also remove packages that need it\n" },
+        Command { names: "purge", flags: "-Rns", needs: "<package>", what: "Remove a package like remove does, and its system settings files" },
+        Command { names: "update upgrade up", flags: "-Syu", what: "Upgrade everything", options: "    --ignore <name>  Leave a package out\n    --devel          Check -git packages for new commits\n" },
+        Command { names: "outdated updates", flags: "-Qu", what: "List packages that have an upgrade", options: "    --devel          Check -git packages for new commits\n" },
+        Command { names: "search find", flags: "-Ss", needs: "<words>", what: "Search by name and description", options: "    --quiet          Print names only\n" },
+        Command { names: "info show view details", flags: "-Si", needs: "<package>", what: "Show a package's details" },
+        Command { names: "list ls installed", flags: "-Q", what: "List installed packages", options: "    --explicit       Only packages you asked for\n    --foreign        Only packages that aren't in a repository\n" },
+        Command { names: "files contents", flags: "-Ql", needs: "<package>", what: "List the files of an installed package" },
+        Command { names: "owner owns", flags: "-Qo", needs: "<file>", what: "Show which package a file belongs to" },
+        Command { names: "autoremove prune orphans", flags: "-Yc", what: "Remove dependencies nothing needs" },
+        Command { names: "clean cleanup autoclean", flags: "-Sc", all: "-Scc", what: "Delete old downloads", options: "    --all            Delete all of them\n" },
+        Command { names: "build make", flags: "-Bi", needs: "<folder>", what: "Build and install a PKGBUILD you have" },
+        Command { names: "source src pkgbuild", flags: "-G", needs: "<package>", what: "Download a package's build files", options: "    --print          Print the PKGBUILD instead\n    --force          Replace a folder that is already there\n" },
+        Command { names: "news", flags: "-Pw", all: "-Pww", what: "Show new Arch news", options: "    --all            Show older news too\n" },
+        Command { names: "stats statistics", flags: "-Ps", what: "Show statistics about installed packages" },
+        Command { names: "config settings", flags: "-Pg", what: "Print the settings in use" },
+    ]
+}
+
+pub fn Command.name(c: Command) -> str { c.names.split(" ").get_cloned(0) ?? "" }
+
+pub fn find(word: str) -> Option<Command> {
+    if word == "" || word.contains(" ") { return .None }
+    for c in list() { if " ${c.names} ".contains(" $word ") { return .Some(c.clone()) } }
+    .None
+}
+
+/// Where the first plain word is. `None` when there is none, or when the words already use pacman's flags.
+priv fn first_word(words: Vec<str>) -> Option<u64> {
+    let skip = false
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        if skip {
+            skip = false
+        } else if word == "--" || word == "-" {
+            return .None
+        } else if word.starts_with("--") {
+            let name = word[2..].clone()
+            if argghh.args.is_operation(name) { return .None }
+            skip = argghh.args.takes_value(name)
+        } else if word.starts_with("-") {
+            let at: u64 = 1
+            for c in word[1..].chars() {
+                let letter = std.text.from_scalar(c)
+                at += letter.len()
+                if argghh.args.is_operation(letter) { return .None }
+                if argghh.args.takes_value(letter) {
+                    skip = at == word.len()
+                    break
+                }
+            }
+        } else {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_file(word: str) -> bool { word.contains(".pkg.tar") }
+
+/// What pacman's flags for `words` are, and the command they came from. `None` when they don't start with a command.
+pub fn translate(words: Vec<str>) -> Option<(str, Vec<str>)> fails { argghh.args.Failure } {
+    let .Some(at) = first_word(words) else { return .None }
+    let word = words[at].clone()
+    if word == "version" {
+        let others: Vec<str> = [words[i].clone() for i in 0..words.len() if i != at]
+        if first_word(others) is .None {
+            let out: Vec<str> = ["-V"]
+            out.append_move(move others)
+            return .Some(("", move out))
+        }
+    }
+    if word == "help" {
+        let topic = words.get_cloned(at + 1) ?? ""
+        if topic == "" || topic == "flags" { return .Some((topic, ["--help"])) }
+        let .Some(c) = find(topic) else { fail argghh.args.Failure { message: "there is no command '$topic', run 'argh help' to see them all" } }
+        return .Some((c.name(), ["--help"]))
+    }
+    let .Some(c) = find(word) else { return .None }
+    let name = c.name()
+    let flags = c.flags.clone()
+    let rest: Vec<str> = []
+    let targets: Vec<str> = []
+    let skip = false
+    let ended = false
+    let piped = false
+    for i in 0..words.len() {
+        if i == at { continue }
+        let w = words[i].clone()
+        if skip {
+            skip = false
+            rest.push(w)
+        } else if w == "-" && !ended {
+            piped = true
+        } else if ended || !w.starts_with("-") {
+            targets.push(w)
+        } else if w == "--" {
+            ended = true
+        } else if w == "-h" || w == "--help" {
+            return .Some((name, ["--help"]))
+        } else if w == "-y" || w == "--yes" {
+            rest.push("--noconfirm")
+        } else if w == "--all" && c.all != "" {
+            flags = c.all.clone()
+        } else if w.starts_with("--") {
+            if argghh.args.is_operation(w[2..].clone()) { fail argghh.args.Failure { message: "'$w' can't be used with 'argh $name'" } }
+            skip = argghh.args.takes_value(w[2..].clone())
+            rest.push(w)
+        } else if w.byte(1) < 128 && argghh.args.is_global(w[1..2].clone()) && argghh.args.takes_value(w[1..2].clone()) {
+            skip = w.len() == 2
+            rest.push(w)
+        } else {
+            fail argghh.args.Failure { message: "'$w' can't be used with 'argh $name', run 'argh help $name' to see its options" }
+        }
+    }
+    if skip { fail argghh.args.Failure { message: "'${rest[rest.len() - 1]}' needs a value" } }
+    if c.needs != "" && targets.len() == 0 && !piped { fail argghh.args.Failure { message: "'argh $name' needs a ${c.needs[1..c.needs.len() - 1]}, like this: argh $word ${c.needs}\nto search for the word, run: argh search $word" } }
+    if name == "update" && targets.len() > 0 {
+        fail argghh.args.Failure { message: "Arch packages are upgraded together: run 'argh update' without names, or 'argh install ${targets[0]}' for that package" }
+    }
+    if name == "install" {
+        let files: u64 = 0
+        for t in targets { if is_file(t) { files += 1 } }
+        if files > 0 && files < targets.len() { fail argghh.args.Failure { message: "install package files and packages by name separately" } }
+        if files > 0 { flags = "-U" }
+    }
+    let out: Vec<str> = [move flags]
+    out.append_move(move rest)
+    if piped { out.push("-") }
+    out.push("--")
+    out.append_move(move targets)
+    .Some((move name, move out))
+}
