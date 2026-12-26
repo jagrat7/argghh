@@ -26,6 +26,14 @@ pub shareable extern service C {
     fn fflush(file: u64) -> i32 = "fflush";
     fn close(fd: i32) -> i32 = "close";
     fn fclose(file: u64) -> i32 = "fclose";
+    fn tcflush(fd: i32, queue: i32) -> i32 = "tcflush";
+    fn tcgetattr(fd: i32, @ptr mut state: [u8]) -> i32 = "tcgetattr";
+    fn tcsetattr(fd: i32, when: i32, @ptr state: [u8]) -> i32 = "tcsetattr";
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn raise(signal: i32) -> i32 = "raise";
+    fn signal(signal: i32, handler: u64) -> u64 = "signal";
+    @c_symbol("argh_on_signal")
+    fn give_back() -> std.ffi.CFn<fn(i32) -> ()>;
     fn setlocale(category: i32, name: std.ffi.CStr) -> u64 = "setlocale";
     fn regcomp(@ptr mut compiled: [u64], text: std.ffi.CStr, flags: i32) -> i32 = "regcomp";
     fn regexec(@ptr compiled: [u64], @ptr text: [u8], count: u64, @ptr mut span: [i32], flags: i32) -> i32 = "regexec";

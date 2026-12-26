@@ -107,7 +107,7 @@ pub fn skip(repos: Vec<str>, mut g: argghh.graph.Graph, c: argghh.ranges.Choice)
 }
 
 /// Lets hooks leave packages out, shows what is left, and with `review = "menus"` asks what to skip.
-pub fn exclude(mut a: argghh.app.App, r: argghh.db.Repos, mut g: argghh.graph.Graph) -> Vec<str> needs { std.sys.Host } fails { argghh.app.Stop } {
+pub fn exclude(mut a: argghh.app.App, r: argghh.db.Repos, mut g: argghh.graph.Graph) -> Vec<str> needs { std.sys.Host, argghh.net.C } fails { argghh.app.Stop } {
     if g.len() == 0 { return [] }
     let removed: Vec<str> = []
     let hook = argghh.hooks.select_upgrades(mut a, rows_of(g, r.names))?

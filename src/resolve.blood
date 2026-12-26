@@ -53,7 +53,7 @@ priv fn Resolver.rebuilt_by(s: Resolver, dep: argghh.dep.Dep) -> Option<str> {
     .None
 }
 
-priv fn pick_number(mut a: argghh.app.App, count: u64) -> u64 needs { std.sys.Stdio } fails { argghh.app.Stop } {
+priv fn pick_number(mut a: argghh.app.App, count: u64) -> u64 needs { std.sys.Stdio, argghh.net.C } fails { argghh.app.Stop } {
     loop {
         a.out.line("\nEnter a number (default=1): ")
         if a.cfg.noconfirm {
@@ -74,7 +74,7 @@ priv fn pick_number(mut a: argghh.app.App, count: u64) -> u64 needs { std.sys.St
 }
 
 /// The repository package that meets `dep`. Asks when several provide it and none is installed.
-pub fn Resolver.sync_match(s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, dep: argghh.dep.Dep, only: Option<u64>, asked_for: bool) -> Option<argghh.db.Ref> needs { std.sys.Stdio } fails { argghh.app.Stop } {
+pub fn Resolver.sync_match(s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, dep: argghh.dep.Dep, only: Option<u64>, asked_for: bool) -> Option<argghh.db.Ref> needs { std.sys.Stdio, argghh.net.C } fails { argghh.app.Stop } {
     let found = r.satisfiers(dep, only)
     if found.len() == 0 { return .None }
     if found.len() == 1 { return .Some(found[0]) }

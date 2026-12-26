@@ -1,4 +1,4 @@
-/// The one question before an install: everything that will happen on a single screen, then `Go?`.
+/// The one question before an install: everything that will happen on a single screen, then Enter.
 namespace argghh.approve
 
 /// Build file changes longer than this are summed up, and shown in full on request.
@@ -69,6 +69,8 @@ pub fn ask_pacman(a: argghh.app.App, targets: Vec<str>, upgrade: bool, excluded:
     args.op = "S"
     let options: Vec<(str, str)> = [("p", "")]
     if upgrade { options.push(("u", "")) }
+    // Twice also takes older versions, which can need other packages.
+    if upgrade && a.args.twice("u sysupgrade") { options.push(("u", "")) }
     if excluded.len() > 0 { options.push(("ignore", std.text.join(excluded, ","))) }
     let problem = false
     for o in options { args.add(o.0, o.1) catch { argghh.args.Failure { .. } => problem = true } }
@@ -167,7 +169,7 @@ priv fn print_facts(mut a: argghh.app.App, f: Facts) {
 }
 
 /// Shows the plan and asks once. Answers nothing when the user wants to leave packages out, which `skipped` then names. Reading the build files again is the only thing that repeats the question.
-pub fn ask(mut a: argghh.app.App, f: Facts, mut skipped: Option<argghh.ranges.Choice>) -> Option<Approval> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+pub fn ask(mut a: argghh.app.App, f: Facts, mut skipped: Option<argghh.ranges.Choice>) -> Option<Approval> needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     print_facts(mut a, f)
     let changes = if a.cfg.on("diffmenu") { read_changes(a, f.shared)? } else { [] }
     for b in f.from_repos {
@@ -187,12 +189,15 @@ pub fn ask(mut a: argghh.app.App, f: Facts, mut skipped: Option<argghh.ranges.Ch
     }
     if a.cfg.noconfirm { return .Some(without_plan(a.cfg, a.args)) }
     let risky = f.unsupported.len() > 0 || f.replaces.len() > 0 || a.swaps.len() > 0
-    let choices = "${if risky { "[y/N" } else { "[Y/n" }}${if hidden { "/d" } else { "" }}]"
-    let hint = if f.can_skip { ", or numbers to skip" } else { "" }
+    let ways: Vec<str> = if risky { ["Type y to continue"] } else { ["Press Enter to continue"] }
+    if hidden { ways.push("d to read the build files") }
+    if f.can_skip { ways.push("numbers to skip") }
+    let question = "${std.text.join(ways, ", ")}: "
     loop {
-        let prompt = a.out.operation_text("${a.out.bold("Go? $choices$hint")} ")
+        let prompt = a.out.operation_text(a.out.bold(question))
         a.out.text(prompt)
         a.out.flush()
+        argghh.term.forget_keys()
         if a.out.broken { fail argghh.app.stop("the plan could not be shown, so nothing was installed") }
         let .Some(line) = argghh.term.read_line() else { fail argghh.app.stop("no answer, so nothing was installed") }
         let reply = std.text.lower(line.trim())
@@ -214,8 +219,46 @@ pub fn ask(mut a: argghh.app.App, f: Facts, mut skipped: Option<argghh.ranges.Ch
             skipped = .Some(choice)
             return .None
         }
-        a.out.warn("Answer y or n${if hidden { ", d to read the build files" } else { "" }}$hint.")
+        a.out.warn("That is not one of the answers.")
     }
+}
+
+/// `-R`: shows everything that goes, and asks once. pacman then gets that list by name, so it can't take anything else
+/// along. pacman asks instead when it has more to say than a list.
+pub fn remove(mut a: argghh.app.App, args: argghh.args.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
+    // With another root, the settings that hold packages back can be others too.
+    if !a.asks_once() || args.has("h help p print print-format sysroot") { return a.pacman(args, a.cfg.noconfirm) }
+    let before = databases(a)
+    let view = args.clone()
+    // pacman refuses to print a removal with this option, which doesn't change what is on the list.
+    view.remove("n nosave")
+    for o in ["print", "print-format"] { view.add(o, if o == "print" { "" } else { "%n %v" }) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
+    let shown = argghh.app.capture(a.pacman_argv(view, true), "")
+    let names: Vec<str> = []
+    let gone: Vec<str> = []
+    let hold = argghh.app.capture(["pacman-conf", "--config", a.cfg.text("pacmanconf"), "HoldPkg"], "")
+    let held = hold.stdout.lines()
+    let is_list = shown.code == 0 && shown.stderr.trim() == "" && hold.code == 0
+    for line in shown.stdout.lines() {
+        let f = line.split(" ")
+        if f.len() != 2 || held.contains(f[0]) { is_list = false }
+        names.push(f[0].clone())
+        gone.push(std.text.join(f, "-"))
+    }
+    if !is_list || gone.len() == 0 { return a.pacman(args, a.cfg.noconfirm) }
+    let list = "${a.out.bold("Remove (${gone.len()}):")} ${std.text.join(gone, ", ")}"
+    a.out.line(list)
+    if !a.cfg.noconfirm && !a.out.go_ahead("remove") { fail argghh.app.stop("nothing was removed") }
+    let exact = args.clone()
+    exact.remove("s recursive u unneeded c cascade")
+    exact.targets = move names
+    loop {
+        a.get_ready()?
+        if !a.is_locked() { break }
+    }
+    let same = a.cfg.noconfirm || databases(a) == before
+    if !same { a.out.warn("The package databases changed after you agreed, so pacman will ask.") }
+    a.pacman_now(exact, same)
 }
 
 /// What a finished package archive says about itself, which can differ from its `.SRCINFO`.

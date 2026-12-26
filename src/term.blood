@@ -133,23 +133,94 @@ pub fn Out.package_link(o: Out, repo: str, arch: str, name: str, text: str) -> s
     "\u{1b}]8;;$url\u{1b}\\$text\u{1b}]8;;\u{1b}\\"
 }
 
-/// One line from standard input, or `.None` at its end. Reads no further than the newline.
-pub fn read_line() -> Option<str> needs { std.sys.Stdio } {
+/// `VEOL` in the C library's `struct termios`: a key besides Enter that ends a line. Nobody sets it: 0 means none.
+const LINE_END: u64 = 28
+const ESCAPE: u8 = 27
+const SIGINT: i32 = 2
+const SIGTTOU: i32 = 22
+/// Hangup, Ctrl+C, Ctrl+\ and `kill`: what ends a program that waits for an answer.
+const ENDINGS: [i32; 4] = [1, SIGINT, 3, 15]
+/// How C's `signal` writes "as usual" and "not at all".
+const AS_USUAL: u64 = 0
+const IGNORED: u64 = 1
+
+/// Takes Escape's meaning away from the terminal, and then lets the signal do what it always does.
+@c_fn("argh_on_signal", signal_safe: true)
+priv fn give_back(number: i32) needs { argghh.net.C } {
+    let state: [u8; 64] = [0; 64]
+    if argghh.net.C.tcgetattr(0, mut state) == 0 {
+        state[LINE_END] = 0
+        // In the background, the terminal would stop the program for this instead.
+        let _ = argghh.net.C.signal(SIGTTOU, IGNORED)
+        let _ = argghh.net.C.tcsetattr(0, 0, state)
+    }
+    let _ = argghh.net.C.signal(number, AS_USUAL)
+    let _ = argghh.net.C.raise(number)
+}
+
+/// One line from standard input, or `.None` at its end. Reads no further than the newline. Escape does what Ctrl+C does.
+pub fn read_line() -> Option<str> needs { std.sys.Stdio, argghh.net.C } {
+    if !std.sys.Stdio.is_tty(0) { return read_bytes(false) }
+    let state: [u8; 64] = [0; 64]
+    if argghh.net.C.tcgetattr(0, mut state) != 0 || state[LINE_END] != 0 { return read_bytes(false) }
+    let handler = argghh.net.C.give_back().raw()
+    let before: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        before[i] = argghh.net.C.signal(ENDINGS[i], handler)
+        if before[i] == IGNORED { let _ = argghh.net.C.signal(ENDINGS[i], IGNORED) }
+    }
+    let ours = state
+    ours[LINE_END] = ESCAPE
+    let _ = argghh.net.C.tcsetattr(0, 0, ours)
+    let line = read_bytes(true)
+    let _ = argghh.net.C.tcsetattr(0, 0, state)
+    for i in 0..4 { let _ = argghh.net.C.signal(ENDINGS[i], before[i]) }
+    if line == .Some("\u{1b}") {
+        std.sys.Stdio.write_out("\n") catch { std.sys.IoError { .. } => {} }
+        let _ = argghh.net.C.kill(0, SIGINT)
+        return .None
+    }
+    line
+}
+
+/// `keys`: the line comes from a keyboard, where Escape ends it too.
+priv fn read_bytes(keys: bool) -> Option<str> needs { std.sys.Stdio, argghh.net.C } {
     let line = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in_max(mut line, 1) catch { std.sys.IoError { .. } => 0 }
         if n == 0 { return if line.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(line)) } }
-        if line.byte(line.len() - 1) == '\n' {
+        let last = line.byte(line.len() - 1)
+        if keys && last == ESCAPE {
+            // An arrow key sends more after its Escape, which the shell would get.
+            forget_keys()
+            return .Some("\u{1b}")
+        }
+        if last == '\n' {
             line.truncate(line.len() - 1)
             return .Some(std.text.from_utf8_lossy(line))
         }
     }
 }
 
+/// Forgets keys that were pressed before the question was there, so that an early Enter doesn't answer it.
+pub fn forget_keys() needs { std.sys.Stdio, argghh.net.C } { if std.sys.Stdio.is_tty(0) { let _ = argghh.net.C.tcflush(0, 0) } }
+
+/// Asks for Enter before `what` happens. Forgets earlier keys, and takes the end of input as no.
+pub fn Out.go_ahead(mut o: Out, what: str) -> bool needs { std.sys.Stdio, argghh.net.C } {
+    let prompt = o.operation_text(o.bold("Press Enter to $what: "))
+    o.text(prompt)
+    o.flush()
+    forget_keys()
+    if o.broken { return false }
+    let .Some(line) = read_line() else { return false }
+    let reply = std.text.lower(line.trim())
+    reply == "" || reply == "y" || reply == "yes"
+}
+
 /// Asks a yes or no question. `preset` answers an empty line or `noconfirm`. The end of input means no.
-pub fn Out.confirm(mut o: Out, question: str, preset: bool, noconfirm: bool) -> bool needs { std.sys.Stdio } {
+pub fn Out.confirm(mut o: Out, question: str, preset: bool, noconfirm: bool) -> bool needs { std.sys.Stdio, argghh.net.C } {
     if noconfirm { return preset }
-    let choices = if preset { " [Y/n] " } else { " [y/N] " }
+    let choices = if preset { " (Enter for yes, n for no) " } else { " (y for yes, Enter for no) " }
     let prompt = o.operation_text("${o.bold(question)}${o.bold(choices)}")
     o.text(prompt)
     o.flush()
@@ -160,7 +231,7 @@ pub fn Out.confirm(mut o: Out, question: str, preset: bool, noconfirm: bool) -> 
 }
 
 /// Asks for a line of text, or takes `answer` when it is set or `noconfirm` is on.
-pub fn Out.ask(mut o: Out, answer: str, noconfirm: bool) -> str needs { std.sys.Stdio } {
+pub fn Out.ask(mut o: Out, answer: str, noconfirm: bool) -> str needs { std.sys.Stdio, argghh.net.C } {
     let head = o.bold(o.green("==> "))
     o.text(head)
     if answer != "" || noconfirm {

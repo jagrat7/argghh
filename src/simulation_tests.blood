@@ -133,7 +133,8 @@ priv fn answer(code: u8, stdout: str) -> std.sys.Output { std.sys.Output { statu
 
 /// The part of the screen the last answer was about. A new list starts when packages were skipped.
 priv fn last_plan(screen: str) -> str {
-    let end = screen.rfind("Go? ") catch { NotFound { .. } => return "" }
+    let cut = try screen.rfind(" to continue")
+    let end = if cut is .Ok(at) { at } else { screen.rfind("Press Enter to remove") catch { NotFound { .. } => return "" } }
     let shown = screen[..end].clone()
     let lists = shown.split(" to upgrade/install.")
     lists[lists.len() - 1].clone()
@@ -149,7 +150,13 @@ priv fn transact(argv: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.S
     let installed = known("/installed")
     let c = Change {}
     if flags.contains("-R") {
-        c.gone = targets.clone()
+        for old in installed { if targets.contains(old.name) { c.gone.push(old.name.clone()) } }
+        // What nothing else needs goes along.
+        let companion = std.sys.Fs.read_text("/companion") catch { _ => "" }
+        if flags.contains("-s") && c.gone.len() > 0 && installed.any({ p => p.name == companion }) && !c.gone.contains(companion) { c.gone.push(companion) }
+        if flags.contains("--print") {
+            return answer(if c.gone.len() == 0 { 1 } else { 0 }, std.text.join(["${p.name} ${p.version}\n" for p in installed if c.gone.contains(p.name)], ""))
+        }
     } else if flags.contains("-U") {
         for t in targets {
             let name = std.path.parent(t) ?? ""
@@ -178,7 +185,7 @@ priv fn transact(argv: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.S
     c.gone.append_cloned(out)
     let plan = last_plan(std.sys.Stdio.Capture.stdout_text() catch { _ => "" })
     if !asks {
-        for name in c.gone { if !plan.contains("$name will be removed") { add("/surprises", "$name removed by ${std.text.join(argv, " ")}\n")? } }
+        for name in c.gone { if !plan.contains("$name will be removed") && !(flags.contains("-R") && installed.any({ p => p.name == name && plan.contains("$name-${p.version}") })) { add("/surprises", "$name removed by ${std.text.join(argv, " ")}\n")? } }
         for p in c.new { if !plan.contains("${p.name}-${p.version}") { add("/surprises", "${p.name}-${p.version} installed by ${std.text.join(argv, " ")}\n")? } }
     }
     add("/done", if asks { "asked\n" } else { "silent\n" })?
@@ -207,7 +214,7 @@ priv fn run_program(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, 
     let archive = "${cmd.cwd}/${name[name.len() - 1]}-2-1-any.pkg.tar.zst"
     match argv[0].clone() {
         "pacman" => transact(argv)?,
-        "mkdir" => answer(0, ""),
+        "mkdir" | "pacman-conf" => answer(0, ""),
         "makepkg" => {
             // makepkg runs what is in the PKGBUILD, whatever it is asked to do.
             let plan = last_plan(std.sys.Stdio.Capture.stdout_text() catch { _ => "" })
@@ -329,13 +336,34 @@ test "nothing happens silently that was not on the screen, whatever others do me
     }
 }
 
+test "nothing is removed silently that was not on the screen, and Enter is enough" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Machine, std.sys.Env.Test, std.sys.Clock.Test, std.Unsafe, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        provide { argghh.net.C, argghh.net.Curl } {
+            let random = std.tape.fresh(seed)
+            let is_calm = random.bool()
+            let a = build_machine(mut random, is_calm)?
+            let before = known("/installed")
+            let name = NAMES[random.pick(8)].clone()
+            a.args = argghh.args.parse(["remove", name.clone()])?
+            let agrees = random.pick(3) > 0
+            std.sys.Stdio.Capture.feed_text(if agrees { ["", "y", "yes"][random.pick(3)].clone() } else { ["n", "x", "no"][random.pick(3)].clone() })
+            std.sys.Stdio.Capture.feed_text("\n")
+            let ended = try argghh.approve.remove(mut a, a.args.clone())
+            let surprises = std.sys.Fs.read_text("/surprises") catch { _ => "" }
+            let done = std.sys.Fs.read_text("/done") catch { _ => "" }
+            if surprises != "" || (!agrees && done.contains("silent")) { explain("not on the screen", "remove $name") }
+            if is_calm && agrees && before.any({ p => p.name == name }) && (!ended.is_ok() || done != "silent\n" || known("/installed").any({ p => p.name == name })) { explain("Enter was not enough", "remove $name") }
+        }
+    }
+}
+
 test "on a calm machine one yes is enough, and everything asked for is there" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, Machine, std.sys.Env.Test, std.sys.Clock.Test, std.Unsafe, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         provide { argghh.net.C, argghh.net.Curl } {
             let random = std.tape.fresh(seed)
             let a = build_machine(mut random, true)?
             let command = ["-S ginkgo", "-S hazel ginkgo", "-Su ginkgo"][random.pick(3)].clone()
-            let (surprises, done, is_content) = run_install(mut a, command, ["y"])?
+            let (surprises, done, is_content) = run_install(mut a, command, [["", "y"][random.pick(2)].clone()])?
             let installed: Vec<str> = ["${p.name}-${p.version}" for p in known("/installed")]
             if surprises != "" || done == "" || done.contains("asked") || !is_content || !installed.contains("ginkgo-2-1") || (command.contains("hazel") && !installed.contains("hazel-2-1")) { explain("one yes was not enough", command) }
         }

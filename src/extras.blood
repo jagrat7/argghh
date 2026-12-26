@@ -92,15 +92,15 @@ pub fn hanging(installed: Vec<argghh.db.Installed>, strict: bool) -> Vec<str> {
 }
 
 /// `-Yc`: removes packages that were only installed as dependencies.
-pub fn remove_hanging(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+pub fn remove_hanging(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     let installed = a.open_local()?.all()
     for p in installed { if !p.is_read { fail argghh.app.stop("the entry of ${p.name} in the package database could not be read, so it is not known what it needs") } }
-    let names = hanging(installed, a.args.twice("c"))
+    let names = hanging(installed, a.args.twice("c clean"))
     if names.len() == 0 { return 0 }
     let args = a.args.globals()
     for word in ["R", "s", "u"] { args.add(word, "") catch { argghh.args.Failure { message } => fail argghh.app.stop(message) } }
     args.targets = names
-    a.pacman(args, a.cfg.noconfirm)
+    argghh.approve.remove(mut a, args)?
 }
 
 /// Empties pacman's cache. Once approved, pacman's own questions are answered with yes.
@@ -134,7 +134,9 @@ pub fn clean(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks,
         let which = if keeps_installed { " of packages that are not installed" } else { "" }
         if a.cfg.mode.has_repo() { what.push(if all { "ALL packages in pacman's cache, databases of repositories you no longer use" } else { "pacman's cached files$which" }) }
         if a.cfg.mode.has_aur() { what.push(if all { "ALL ${folders.len()} AUR build folders" } else { "AUR build folders$which" }) }
-        if !a.out.confirm("Remove ${std.text.join(what, " and ")}?", !all, false) { return 0 }
+        let things = std.text.join(what, " and ")
+        argghh.term.forget_keys()
+        if !(if all { a.out.confirm("Remove $things?", false, false) } else { a.out.go_ahead("remove $things") }) { return 0 }
     }
     if a.cfg.mode.has_repo() {
         if !a.conf.cache_dirs.any({ d => std.sys.Fs.exists(d) ?? false }) {

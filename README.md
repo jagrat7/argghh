@@ -15,10 +15,10 @@ Sync Make Dependency (1): rust-1:1.100.1-1
 Only needed to build, removed afterwards: rust
 :: Build files of paru: first install
    (the PKGBUILD, or what changed since you last approved it)
-:: Go? [Y/n]
+:: Press Enter to continue:
 ```
 
-Conflicts, replacements, PGP keys and unsupported architectures are on the same screen. Before installing, argghh reads the conflicts of the finished package as well. If one wasn't on the screen, pacman asks about it. If a package would be removed, the default answer is no. Long diffs are summed up, and `d` shows them. In an upgrade, a number skips that package.
+Conflicts, replacements, PGP keys and unsupported architectures are on the same screen. Escape or Ctrl+C stops. Before installing, argghh reads the conflicts of the finished package as well. If one wasn't on the screen, pacman asks about it. If an install would remove a package, Enter stops it and you have to type `y`. Long diffs are summed up, and `d` shows them. In an upgrade, a number skips that package.
 
 argghh asks something else only when it can't know the answer: which package you meant when you name something that several provide, which AUR package to trust for a dependency, or what to do about a conflict between repository packages. For yay's menus, set `yay.opt.review = "menus"` or run `argh --review menus --save`.
 
@@ -36,7 +36,7 @@ Median times. The number in brackets is how many times longer the other program 
 | Package details | `argh info firefox` | **1.8 ms** | 332 ms (181x) | 160 ms (88x) |
 | Search, with the AUR | `argh search wallpaperengine` | **369 ms** | 687 ms (1.9x) | 527 ms (1.4x) |
 | Search and pick | `argh firefox` | **459 ms** | 706 ms (1.5x) | 673 ms (1.5x) |
-| Install from the repositories, until pacman starts | `argh install htop` | **22.6 ms** | 182 ms (8.0x) | 144 ms (6.4x) |
+| Install from the repositories, until pacman starts | `argh install --yes htop` | **22.6 ms** | 182 ms (8.0x) | 144 ms (6.4x) |
 | List packages that aren't in a repository | `argh list --foreign` | **3.0 ms** | 155 ms (53x) | 158 ms (53x) |
 | List installed packages | `argh list` | **2.0 ms** | 21.6 ms (11x) | 24.9 ms (13x) |
 | List a package's files | `argh files bash` | **1.9 ms** | 22.0 ms (11x) | 25.6 ms (13x) |
@@ -51,6 +51,8 @@ Why it is faster:
 - **It asks the AUR while pacman refreshes its databases**, so an upgrade with nothing to do takes no longer than `pacman -Syu`.
 
 Lists and package details are only this fast in English. In other languages argghh runs pacman, which prints translated text.
+
+Without `--yes`, a repository install takes 0.16 seconds to reach the question, because argh asks pacman for the full list first.
 
 Commands that need the AUR wait about a third of a second for its server, which no program can avoid. How much `argh outdated` gains depends on your packages: in a container with three AUR packages it was 1.6x over yay, not 3x.
 
