@@ -1,0 +1,19 @@
+#!/bin/bash
+# Runs the tests that work on native code with guard pages, and with the address, thread and undefined-behavior sanitizers.
+# libcurl is never closed before argh exits, so leaks are not counted.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+names=()
+while read -r name; do names+=(-k "$name"); done < <(grep -hE '^test ".*(seed: u64\)|\) needs)' -r src | grep -v std.Tape | sed -E 's/^test "([^"]*)".*/\1/')
+blood check >/dev/null || exit 1
+for mode in --guard --asan --tsan --ubsan; do
+  (ASAN_OPTIONS=detect_leaks=0 blood --frozen test --all-reaching "$mode" "${names[@]}" >"$out/$mode" 2>&1; echo $? >"$out/$mode.code") &
+done
+wait
+bad=0
+for mode in --guard --asan --tsan --ubsan; do
+  if [ "$(cat "$out/$mode.code")" = 0 ]; then echo "ok   $mode ($(tail -1 "$out/$mode" | grep -o 'passed=[0-9]*'))"; else echo "FAIL $mode"; grep -v '^      ' "$out/$mode" | tail -25; bad=1; fi
+done
+exit $bad

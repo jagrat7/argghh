@@ -1,0 +1,20 @@
+#!/bin/bash
+# Looks for inputs that break a property. Every property test gets its own process, half the cores at a time.
+# usage: fuzz [SECONDS] [WORD]    SECONDS per property (10), only properties whose name has WORD.
+# A failure prints a replay token: blood test --replay TOKEN --engine vm
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+seconds=${1:-10} word=${2:-}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+blood check >/dev/null || exit 1
+grep -hE '^test ".*mut random: std\.Tape' -r src | sed -E 's/^test "([^"]*)".*/\1/' | grep -F -- "$word" >"$out/names"
+export seconds out
+xargs -d '\n' -P "$(($(nproc) / 2))" -I{} bash -c '
+  log="$out/$(printf %s "$1" | cksum | cut -d" " -f1)"
+  if timeout $((seconds * 4 + 60)) blood --frozen test -k "$1" --fuzz "${seconds}s" >"$log" 2>&1; then
+    echo "ok   $1 ($(grep -oE "(cases|candidates)=[0-9]+" "$log" | head -1))"
+  else
+    echo "FAIL $1"; grep -vE "^    " "$log" | cut -c1-240 | head -14; touch "$out/failed"
+  fi' _ {} <"$out/names"
+[ ! -e "$out/failed" ]

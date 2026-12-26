@@ -1,0 +1,28 @@
+#!/bin/bash
+# Every command word, also the other names, completes to the options that its own help page lists. Nothing is installed.
+# usage: completions    Needs build/argh. fish and zsh are checked when they are there.
+root=$(cd "$(dirname "$0")/../.." && pwd)
+argh="$root/build/argh" bad=0 total=0
+_init_completion() { cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} words=("${COMP_WORDS[@]}") cword=$COMP_CWORD; }
+compopt() { :; }
+source "$root/completions/argh.bash"
+in_bash() { COMP_WORDS=(argh "$1" "$2") COMP_CWORD=2 COMP_LINE="argh $1 $2" COMPREPLY=(); _argh; printf '%s\n' "${COMPREPLY[@]}"; }
+in_fish() { fish --no-config -c "source '$root/completions/argh.fish'; complete -C 'argh $1 $2'" | cut -f1; }
+# What the function for zsh hands to compadd.
+in_zsh() { zsh -fc 'compadd() { shift; print -l -- $@ }; _describe() { :; }; compdef() { :; }; autoload() { :; }
+  words=(argh '"$1 $2"'); CURRENT=3 service=none; _message() { :; }; source "'"$root"'/completions/_argh" 2>/dev/null; service=argh; _pacman_zsh_comp 2>/dev/null'; }
+compare() { # shell, word, expected, found
+  total=$((total + 1))
+  missing=$(comm -23 <(sort -u <<<"$3") <(sort -u <<<"$4"))
+  [ -z "$missing" ] || { bad=$((bad + 1)); echo "FAIL $1: argh $2 does not complete $(tr '\n' ' ' <<<"$missing")"; }
+}
+shells=(bash); for s in fish zsh; do command -v $s >/dev/null && shells+=($s); done
+for name in $("$argh" help | sed -n '/^Commands:/,/^$/s/^    \([a-z]*\) .*/\1/p'); do
+  page=$("$argh" help "$name")
+  options=$(grep -oE '^    (-[a-z], )?--[a-z]+' <<<"$page" | grep -oE -- '--[a-z]+')
+  for word in "$name" $(sed -n 's/^Other names: //p' <<<"$page" | tr -d ,); do
+    for s in "${shells[@]}"; do compare "$s" "$word" "$options" "$(in_$s "$word" --)"; done
+  done
+done
+[ "$bad" = 0 ] && echo "ok   $total words complete their options in ${shells[*]}"
+[ "$bad" = 0 ] && [ "$total" -gt 40 ]

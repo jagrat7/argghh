@@ -24,9 +24,37 @@ jobs:
           curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
           sh install.sh --version 0.0.22 --root /opt/blood
           echo /opt/blood/bin >> "$GITHUB_PATH"
-      - name: Check and test
+      - name: Test, lint, break things
         run: |
           # argh drops privileges when it runs as root, so these run as a user.
           useradd -m builder
           chown -R builder .
-          runuser -u builder -- env HOME=/home/builder PATH="$PATH" sh -c "blood pkg fetch && blood check && blood test"
+          runuser -u builder -- env HOME=/home/builder PATH="$PATH" make test verify-quick
+
+  install:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/next'
+    needs: quick
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git clang curl python util-linux
+          echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+          locale-gen
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22 --root /opt/blood
+          echo /opt/blood/bin >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$PWD"
+          make build
+      - name: Compare with pacman
+        run: scripts/verify/argghh-verify repos
+      - name: Install real packages
+        run: |
+          install -m755 build/argh /usr/bin/argh
+          bash scripts/verify/container-steps
