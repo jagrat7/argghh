@@ -1,23 +1,23 @@
 # Lua configuration (`init.lua`)
 
-yay can optionally load a Lua configuration file, `init.lua`. `init.lua` overlays whatever is in `config.json`, and any command-line flag you pass still wins over `init.lua`.
+argghh can optionally load a Lua configuration file, `init.lua`. `init.lua` overlays whatever is in `config.json`, and any command-line flag you pass still wins over `init.lua`.
 
-yay uses the [Lua 5.1 interpreter](https://www.lua.org/manual/5.1/) to run `init.lua`. The Lua standard library is available.
+argghh uses a [Lua 5.1](https://www.lua.org/manual/5.1/) interpreter to run `init.lua`. The base, `string`, `table`, `math` and `bit` libraries are available, along with `require`, `io.open`, `io.lines`, `io.popen`, `io.write`, and `os.getenv`, `os.time`, `os.clock`, `os.date`, `os.remove`, `os.rename`, `os.execute`. Coroutines, `setfenv` and `loadstring` are not.
+
+The settings table keeps the name `yay`, so a config written for yay works unchanged. `argh` is another name for the same table.
 
 ## Location
 
 `init.lua` is looked up, in order:
 
-1. `$XDG_CONFIG_HOME/yay/init.lua`
-2. `$HOME/.config/yay/init.lua`
+1. `$XDG_CONFIG_HOME/argh/init.lua`
+2. `$HOME/.config/argh/init.lua`
 
 [Example init.lua](./init.lua)
 
 ## Editor support
 
-<p class="api-since">Available from yay v13.1.0</p>
-
-yay ships a [lua-language-server](https://luals.github.io/) type definition file
+argghh ships a [lua-language-server](https://luals.github.io/) type definition file
 at [`meta/yay.d.lua`](../meta/yay.d.lua). It declares the `yay` global,
 every `yay.opt` field, and all autocmd event payloads so your editor can provide
 completion, hover documentation, and catch typos such as unknown option names or
@@ -33,20 +33,18 @@ With a `.luarc.json` in your project root, next to `init.lua`:
 {
   "runtime": { "version": "Lua 5.1" },
   "workspace": {
-    "library": ["/usr/share/yay/meta"]
+    "library": ["/usr/share/argh/meta"]
   }
 }
 ```
 
-Replace `/usr/share/yay/meta` with the path to the `meta/` directory in your
-local yay checkout or installation. The runtime version should be `Lua 5.1`
-because yay runs `init.lua` through the [gopher-lua](https://github.com/yuin/gopher-lua) Lua 5.1 interpreter.
+Replace `/usr/share/argh/meta` with the path to the `meta/` directory in your
+local argghh checkout or installation. The runtime version should be `Lua 5.1`
+because argghh runs `init.lua` through the [Lua 5.1 interpreter written in Blood](https://github.com/anomalyco/blood/tree/HEAD/pkg/lua).
 
 lua-language-server is available for [VS Code](https://marketplace.visualstudio.com/items?itemName=sumneko.lua), [Neovim](https://luals.github.io/#neovim-install), [JetBrains](https://plugins.jetbrains.com/plugin/22315-sumnekolua), and [other editors](https://luals.github.io/#other-install) that support the Language Server Protocol.
 
 ## Setting options with `yay.opt`
-
-<p class="api-since">Available from yay v13.0.0</p>
 
 Assign to keys on the `yay.opt` table using the exact option names shown
 below.
@@ -59,7 +57,7 @@ yay.opt.request_split_n = 150
 yay.opt.editor = os.getenv("EDITOR") or "vi"
 ```
 
-Unknown keys and values of the wrong type are treated as errors. yay aborts
+Unknown keys and values of the wrong type are treated as errors. argghh aborts
 startup and reports the offending keys/values so misconfigurations fail fast.
 
 ### Available options
@@ -71,7 +69,7 @@ startup and reports the offending keys/values so misconfigurations fail fast.
 `gpg_bin`, `gpg_flags`, `mflags`, `sort_by`, `search_by`, `git_flags`,
 `remove_make`, `sudo_bin`, `sudo_flags`
 
-**Strings (Available from yay v13.0.1)**
+**Strings**
 
 `answer_clean`, `answer_diff`, `answer_edit`
 
@@ -94,9 +92,9 @@ lives at [`doc/init.lua`](init.lua).
 A PKGBUILD repository is a directory of PKGBUILDs, local or served over git.
 Packages found in one **take priority over the AUR**, both as targets and as
 dependencies, so a repository can mask an AUR package with a custom build.
-Installed packages owned by a repository are upgraded from it on `yay -Syu`
-(or `yay -Sua`), and `yay -Si` shows them. Use `repo/pkg`, for example
-`yay -S yay-pkgbuild/foo`, to name a repository explicitly. Earlier
+Installed packages owned by a repository are upgraded from it on `argh -Syu`
+(or `argh -Sua`), and `argh -Si` shows them. Use `repo/pkg`, for example
+`argh -S yay-pkgbuild/foo`, to name a repository explicitly. Earlier
 repositories (by name) mask later ones. PKGBUILD repositories are configured
 only through `init.lua`.
 
@@ -119,12 +117,12 @@ yay.opt.pkgbuild_repos = {
 ### `url`
 
 The repository location, following the makepkg source convention. The scheme
-decides how yay treats it:
+decides how argghh treats it:
 
 - `https://`, `ssh://`, scp-style `user@host:path`, `git+file:///…`, and
   absolute paths ending in `.git` are cloned into `<BuildDir>/.pkgbuild-repos`.
-  The clone is created on first use and pulled on `yay -Sy`, so routine
-  installs work offline. If the pull fails, yay warns and keeps using the
+  The clone is created on first use and pulled on `argh -Sy`, so routine
+  installs work offline. If the pull fails, argghh warns and keeps using the
   existing clone. If a repository's `url` changes, the clone is repointed on
   the next refresh.
 - `file:///…` and other absolute paths are scanned in place, with no clone and
@@ -132,13 +130,13 @@ decides how yay treats it:
 
 `http://` and `git://` are rejected because they are unauthenticated, and a
 repository's PKGBUILDs run at build time. Relative paths are rejected so a
-repository never depends on the directory yay is run from.
+repository never depends on the directory argghh is run from.
 
 ### `depth`
 
-How many directory levels below the repository root yay scans for PKGBUILDs.
+How many directory levels below the repository root argghh scans for PKGBUILDs.
 Defaults to `3`. Hidden directories are skipped. Each package directory needs a
-`PKGBUILD` and a committed `.SRCINFO`. yay never generates `.SRCINFO` while
+`PKGBUILD` and a committed `.SRCINFO`. argghh never generates `.SRCINFO` while
 indexing, because that would execute the PKGBUILD. A directory whose `.SRCINFO`
 is missing or unparseable is skipped with a warning.
 
@@ -152,9 +150,7 @@ the repository's own workflow.
 
 ## Logging with `yay.log`
 
-<p class="api-since">Available from yay v13.0.0</p>
-
-Lua config and hooks can write through yay's normal logger:
+Lua config and hooks can write through argghh's normal logger:
 
 ```lua
 yay.log.debug("build dir:", yay.opt.build_dir)
@@ -169,17 +165,15 @@ hook stops.
 
 ## Requiring modules with `require()`
 
-<p class="api-since">Available from yay v13.0.1</p>
-
 `init.lua` can pull in other Lua files with the standard `require()`
-function. yay prepends the directory that contains `init.lua` to
-`package.path`, so modules resolve relative to your yay config directory
-rather than the directory you run yay from.
+function. argghh prepends the directory that contains `init.lua` to
+`package.path`, so modules resolve relative to your argghh config directory
+rather than the directory you run argghh from.
 
 Given this layout:
 
 ```
-$XDG_CONFIG_HOME/yay/
+$XDG_CONFIG_HOME/argh/
   init.lua
   hooks/
     maintainer_change.lua
@@ -207,11 +201,9 @@ as if it were written inline.
 
 ## Upgrade selection hooks
 
-<p class="api-since">Available from yay v13.0.0</p>
-
-`UpgradeSelect` runs during `yay -Syu` after yay has built and sorted the
+`UpgradeSelect` runs during `argh -Syu` after argghh has built and sorted the
 upgrade graph, and before the native "Packages to exclude" menu is printed.
-The hook can return package names to exclude. By default, yay still shows the
+The hook can return package names to exclude. By default, argghh still shows the
 native menu after applying hook exclusions.
 
 ```lua
@@ -233,13 +225,13 @@ yay.create_autocmd("UpgradeSelect", {
 ```
 
 Multiple `UpgradeSelect` hooks run in registration order. Their `exclude`
-lists are unioned. If any hook returns `skip_menu = true`, yay applies all hook
+lists are unioned. If any hook returns `skip_menu = true`, argghh applies all hook
 exclusions and skips the native menu. With `skip_menu = false` or no return
 value, hook exclusions are applied first and then the native menu is shown.
 
-More examples: [`doc/examples/recently_modified.lua`](https://github.com/Jguer/yay/blob/next/doc/examples/recently_modified.lua)
+More examples: [`doc/examples/recently_modified.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/recently_modified.lua)
 (pre-exclude recently modified AUR upgrades) and
-[`doc/examples/maintainer_change.lua`](https://github.com/Jguer/yay/blob/next/doc/examples/maintainer_change.lua) (warn on
+[`doc/examples/maintainer_change.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/maintainer_change.lua) (warn on
 AUR maintainer changes).
 
 Returned exclusions must name packages from `event.data.upgrades`. Unknown
@@ -287,12 +279,10 @@ The callback receives this table:
 ```
 
 For selectable `data.upgrades` entries, `id` matches the number shown in the
-native menu. `pulled_dependencies` entries are shown separately by yay and use
+native menu. `pulled_dependencies` entries are shown separately by argghh and use
 `id = 0` because they are not directly selectable.
 
 ## AUR pre-install hooks
-
-<p class="api-since">Available from yay v13.0.0</p>
 
 `init.lua` can register hooks with a small autocmd API:
 
@@ -311,10 +301,10 @@ after the AUR PKGBUILD repositories are downloaded and merged. It runs before
 the clean, diff, and edit menus, and before source downloads or builds.
 
 Use `yay.abort("message")` for controlled policy stops without a Lua
-traceback. If a callback raises a Lua error, yay aborts the install before
+traceback. If a callback raises a Lua error, argghh aborts the install before
 build work starts and includes the Lua traceback for debugging.
 
-Changing fields in the Lua `event` table does not change yay's internal
+Changing fields in the Lua `event` table does not change argghh's internal
 package state. Hooks can still edit files through Lua's normal `io` and `os`
 libraries; later menus and build steps will see those file changes.
 
@@ -400,11 +390,13 @@ yay.create_autocmd("AURPreInstall", {
 
 ## AUR post-download hooks
 
-<p class="api-since">Available from yay v13.0.0</p>
-
 `AURPostDownload` runs once per AUR package base, in sorted package-base order,
-after yay runs `makepkg --verifysource` for package sources and before
+after argghh runs `makepkg --verifysource` for package sources and before
 compatibility checks, PGP key import prompts, builds, or package installs.
+
+This is after you approved the build files. If the callback changes them, argghh shows
+the changes and asks once more, unless `--noconfirm` is used. To have your changes on the
+first screen instead, use `AURPreInstall`.
 
 Use `yay.abort("message")` to stop the operation without a Lua traceback.
 `AURPostDownload` receives the same payload shape as `AURPreInstall`; only the
@@ -448,10 +440,8 @@ yay.create_autocmd("AURPostDownload", {
 
 ## Post-install hooks
 
-<p class="api-since">Available from yay v13.0.0</p>
-
 `PostInstall` fires once after a successful install/upgrade transaction, before
-yay exits. It is skipped when `--downloadonly` (`-w`) is used. Because the
+argghh exits. It is skipped when `--downloadonly` (`-w`) is used. Because the
 installation is already complete when the callback runs, calling `yay.abort`
 logs the message but cannot roll back anything.
 
@@ -469,25 +459,25 @@ logs the message but cannot roll back anything.
         source        = "aur",        -- "aur" | "sync" | "local" | "srcinfo" | "pkgbuild_repo" | "missing"
         reason        = "explicit",   -- "explicit" | "dependency" | "make_dependency" | "check_dependency" | "unknown"
       },
-      -- one entry per package yay resolved; sorted alphabetically
+      -- one entry per package argghh resolved; sorted alphabetically
     },
   },
 }
 ```
 
-The `packages` array covers every node yay resolved into the transaction (all
+The `packages` array covers every node argghh resolved into the transaction (all
 sources, all topo layers). Transitive repo dependencies pulled in by pacman
-but not explicitly tracked by yay are **not** included. The callback is
+but not explicitly tracked by argghh are **not** included. The callback is
 fire-and-forget: no return value is read.
 
-More examples: [`doc/examples/install_log.lua`](https://github.com/Jguer/yay/blob/next/doc/examples/install_log.lua)
+More examples: [`doc/examples/install_log.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/install_log.lua)
 (append every installed/upgraded package to a persistent log file).
 
 ### Example
 
 ```lua
 yay.create_autocmd("PostInstall", {
-  desc = "log every package yay installed",
+  desc = "log every package argghh installed",
   callback = function(event)
     for _, pkg in ipairs(event.data.packages) do
       yay.log.info(pkg.name .. " " .. pkg.version .. " (" .. pkg.source .. ")")
@@ -498,7 +488,7 @@ yay.create_autocmd("PostInstall", {
 
 ## Search-filter hooks
 
-`SearchFilter` runs during `yay -Ss` and the `yay -S` number menu, after
+`SearchFilter` runs during `argh -Ss` and the `argh -S` number menu, after
 results are ranked and sorted but before they are displayed. The callback
 receives the full ordered result list and may return a filtered or reordered
 subset. Returning `nil` (or nothing) leaves the list unchanged.
@@ -509,8 +499,6 @@ error; duplicate refs are deduplicated first-wins. Hook errors are logged and
 the **unfiltered** results are shown rather than aborting the command.
 
 ### SearchFilter event
-
-<p class="api-since">Available from yay v13.0.0</p>
 
 ```lua
 {
@@ -536,7 +524,7 @@ the **unfiltered** results are shown rather than aborting the command.
 The callback must return `nil` or an array of `{source=, name=}` tables. Every
 `(source, name)` pair must exist in the input; unknown pairs are an error.
 
-More examples: [`doc/examples/hide_first_submitted.lua`](https://github.com/Jguer/yay/blob/next/doc/examples/hide_first_submitted.lua)
+More examples: [`doc/examples/hide_first_submitted.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/hide_first_submitted.lua)
 (hide AUR packages submitted in the last 14 days).
 
 ### Example
@@ -558,14 +546,14 @@ yay.create_autocmd("SearchFilter", {
 
 ## Render hooks
 
-`RenderAUR` and `RenderSync` fire once per result row during `yay -Ss` and
-the `yay <pkg>` number menu, after results are ranked, sorted, and (optionally)
+`RenderAUR` and `RenderSync` fire once per result row during `argh -Ss` and
+the `argh <pkg>` number menu, after results are ranked, sorted, and (optionally)
 filtered. The callback receives per-package metadata and may return a `string`
-that fully replaces what yay would print for that row. Returning `nil` (or
-nothing) falls back to yay's built-in formatting.
+that fully replaces what argghh would print for that row. Returning `nil` (or
+nothing) falls back to argghh's built-in formatting.
 
 The menu number prefix (magenta index shown in the number menu) is always
-prepended by yay itself; the callback controls only the package portion of the
+prepended by argghh itself; the callback controls only the package portion of the
 line. `-q`/`--quiet` (minimal verbosity) is unaffected — name-only output
 never calls these hooks. Hook errors are logged and that row falls back to
 default rendering rather than aborting the command.
@@ -574,13 +562,11 @@ Multiple hooks of the same event **run in registration order**; the **last**
 hook that returns a non-`nil` string wins. A later hook returning `nil` does
 not undo an earlier hook's string.
 
-More examples: [`doc/examples/single_line.lua`](https://github.com/Jguer/yay/blob/next/doc/examples/single_line.lua)
+More examples: [`doc/examples/single_line.lua`](https://github.com/jagrat7/argghh/blob/next/doc/examples/single_line.lua)
 (reproduces `yay.opt.single_line_results` with colored, single-line AUR and
 sync results).
 
 ### RenderAUR event
-
-<p class="api-since">Available from yay v13.1.0</p>
 
 ```lua
 {
@@ -602,8 +588,6 @@ sync results).
 ```
 
 ### RenderSync event
-
-<p class="api-since">Available from yay v13.1.0</p>
 
 ```lua
 {

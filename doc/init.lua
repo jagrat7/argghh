@@ -6,7 +6,9 @@
 
 yay.opt.aururl = "https://aur.archlinux.org"
 yay.opt.aurrpcurl = ""
-yay.opt.build_dir = os.getenv("HOME") .. "/.cache/yay"
+-- "once" shows one plan and asks one question. "menus" asks like yay does.
+yay.opt.review = "once"
+yay.opt.build_dir = os.getenv("HOME") .. "/.cache/argh"
 yay.opt.editor = os.getenv("EDITOR") or os.getenv("VISUAL") or "vi"
 yay.opt.editor_flags = ""
 yay.opt.pager = os.getenv("PAGER") or ""
