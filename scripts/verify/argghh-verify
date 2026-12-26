@@ -158,6 +158,10 @@ def simulate(binary, case, extra=(), answers=None):
         cut = words.index("--") if "--" in words else len(words)
         commands.append(" ".join([words[0], *sorted(words[1:cut]), *(["--", *sorted(words[cut + 1:])] if cut < len(words) else [])]))
     shutil.rmtree(home, ignore_errors=True)
+    # Sources are downloaded side by side, and yay starts them in any order.
+    downloads = [i for i, c in enumerate(commands) if "--verifysource" in c]
+    for i, c in zip(downloads, sorted(commands[i] for i in downloads)):
+        commands[i] = c
     return result, commands
 
 
@@ -189,7 +193,7 @@ def main():
     command, rest = (sys.argv[1] if len(sys.argv) > 1 else "help"), sys.argv[2:]
     if command == "build":
         BIN.parent.mkdir(exist_ok=True)
-        return subprocess.call(["make", "build"], cwd=ROOT)
+        return subprocess.call(["just", "build"], cwd=ROOT)
     if command == "doctor":
         need(BIN, "build/argh")
         newest = max(p.stat().st_mtime for p in (ROOT / "src").rglob("*.blood"))
