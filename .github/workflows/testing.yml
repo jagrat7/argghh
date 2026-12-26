@@ -33,10 +33,9 @@ jobs:
           echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
           locale-gen
       - uses: actions/checkout@v7
-      - name: Install Blood 0.0.22
+      - name: Install Blood
         run: |
-          curl -fsSLO --retry 5 https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-          sh install.sh --version 0.0.22 --root /opt/blood
+          scripts/install-blood /opt/blood
           echo /opt/blood/bin >> "$GITHUB_PATH"
       - name: ${{ matrix.name }}
         run: |

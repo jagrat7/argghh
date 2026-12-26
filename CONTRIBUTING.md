@@ -2,16 +2,15 @@
 
 ## Build from source
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer and [just](https://just.systems). Newer versions of Blood can't build argghh yet.
+argghh is written in [Blood](https://github.com/anomalyco/blood). Blood uses Clang, a C compiler, to make the program, and [just](https://just.systems) runs the commands below.
 
 ```sh
 sudo pacman -S --needed git base-devel clang just
 
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh |
-  sh -s -- --version 0.0.22
+git clone https://github.com/jagrat7/argghh && cd argghh
+scripts/install-blood            # the version argghh uses, into ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
-git clone https://github.com/jagrat7/argghh && cd argghh
 just build            # build/argh
 sudo just install     # or, without sudo: just install ~/.local
 ```
@@ -30,6 +29,13 @@ just verify   # compare with yay and pacman, changes nothing on your system
 `scripts/verify/container-test` installs real packages in a throwaway Arch container. It needs podman.
 
 [`doc/features/`](doc/features/README.md) lists what argghh does and how to check each part.
+
+## Moving to a newer Blood
+
+`package.blood` names one version of Blood, because new ones come out almost daily and often change the language. Blood stops accepting old ones quickly, so raise it now and then:
+
+1. Change `toolchain` in `package.blood`, and run `scripts/install-blood`.
+2. Run `blood pkg update`, then the checks above.
 
 ## Releasing
 

@@ -1,0 +1,9 @@
+#!/bin/bash
+# Installs the version of Blood that package.blood asks for.
+# usage: install-blood [FOLDER]    ~/.blood by default
+set -euo pipefail
+version=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' "$(dirname "$0")/../package.blood")
+installer=$(mktemp)
+trap 'rm -f "$installer"' EXIT
+curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$installer"
+sh "$installer" --version "$version" --root "${1:-$HOME/.blood}"

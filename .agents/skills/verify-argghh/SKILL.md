@@ -10,7 +10,7 @@ argghh is a short-lived command-line program. There is no server: build it once,
 ## Launch
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"      # Blood 0.0.22, pinned in package.blood
+export PATH="$HOME/.blood/bin:$PATH"      # the Blood version in package.blood, from scripts/install-blood
 scripts/verify/argghh-verify build        # writes build/argh
 ```
 
