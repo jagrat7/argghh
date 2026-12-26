@@ -18,9 +18,6 @@ argh info <pkg>      # show details
 
 See [all commands](doc/commands.md), or run `argh help`. pacman's and yay's flags still work, so `argh -Syu` does what you expect.
 
-> [!WARNING]
-> Blood is pre-alpha, and argghh is new. It runs `pacman` through `sudo`. Read what it is about to do before you press Enter.
-
 ## One question
 
 <p align="center">
