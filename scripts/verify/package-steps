@@ -1,0 +1,30 @@
+#!/bin/bash
+# Runs as root inside a disposable Arch container without argh: builds the AUR package from build/aur, installs it, and lets it
+# replace and remove itself.
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/container-common"
+aur=/home/tester/argghh-bin
+cp -r "$here/../../build/aur" "$aur" && chown -R tester "$aur"
+# The container's pacman skips man pages, which would hide a missing one.
+sed -i '/^NoExtract/d' /etc/pacman.conf
+version=$(sed -n 's/^pkgver=//p' "$aur/PKGBUILD")
+
+owned() { for f in "$@"; do [ "$(pacman -Qqo "$f")" = argghh-bin ] || return 1; done; }
+unchanged() { pacman -Qkk argghh-bin 2>&1 | tee /tmp/altered; grep -q ' 0 altered files' /tmp/altered; }
+has_version() { [ "$(pacman -Q argghh-bin)" = "argghh-bin $version-1" ]; }
+says_version() { [ "$(as argh --version)" = "argh v$version" ]; }
+
+dir=$aur check ".SRCINFO matches the PKGBUILD" as sh -c 'makepkg --printsrcinfo | diff - .SRCINFO'
+dir=$aur check "makepkg -si installs it" as makepkg -si --noconfirm
+check "pacman has argghh-bin $version" has_version
+check "it owns the program, the man page, the Lua types and the license" \
+  owned /usr/bin/argh /usr/share/man/man8/argh.8.gz /usr/share/argh/meta/yay.d.lua /usr/share/licenses/argghh-bin/LICENSE.blood
+check "its files are as pacman installed them" unchanged
+check "argh runs and prints that version" says_version
+check "argh finds its own package" sh -c 'argh files argghh-bin | grep -q "/usr/bin/argh$"'
+asks 1 "argh replaces itself while it runs" argh build "$aur"
+check "argh still runs" says_version
+asks 1 "argh removes itself" argh remove argghh-bin
+check "the package is gone" gone argghh-bin
+check "nothing is left in /usr" sh -c '! ls -d /usr/bin/argh /usr/share/argh /usr/share/licenses/argghh-bin'
+finish

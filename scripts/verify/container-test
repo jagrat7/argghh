@@ -1,14 +1,16 @@
 #!/bin/bash
 # Real installs in disposable Arch containers: argghh builds and installs packages, and pacman confirms them.
 # usage: container-test [STEPS..]    everyday-steps and surprise-steps, side by side. Needs podman and build/argh. Nothing on
-# this machine changes.
+# this machine changes. package-steps installs what `make package` made instead.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$root/build/verify"
 [ $# -gt 0 ] || set -- everyday-steps surprise-steps
 running=()
 for steps in "$@"; do
-  podman run --rm -i -v "$root/build/argh:/usr/bin/argh:ro" -v "$root/scripts/verify:/verify:ro" \
+  program="$root/build/argh:/usr/bin/argh:ro"
+  [ "$steps" != package-steps ] || program="$root/build/aur:/build/aur:ro"
+  podman run --rm -i -v "$program" -v "$root/scripts/verify:/verify:ro" \
     docker.io/library/archlinux:base-devel bash "/verify/$steps" >"$root/build/verify/$steps.log" 2>&1 </dev/null &
   running+=($!)
 done

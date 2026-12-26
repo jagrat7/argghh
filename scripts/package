@@ -1,0 +1,21 @@
+#!/bin/bash
+# Packs build/argh into build/aur: the archive for a GitHub release, and the PKGBUILD and .SRCINFO for the AUR.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/app.blood)
+name=argghh-$version
+out=build/aur
+rm -rf "$out" "build/$name"
+mkdir -p "$out"
+
+make -s install DESTDIR="build/$name" PREFIX=/usr
+install -Dm644 packaging/LICENSE.blood "build/$name/usr/share/licenses/argghh-bin/LICENSE.blood"
+# The same program always gives the same archive, so its checksum can be compared.
+tar -C build --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -c "$name" |
+  gzip -n >"$out/$name-x86_64.tar.gz"
+rm -rf "build/$name"
+
+sum=$(sha256sum "$out/$name-x86_64.tar.gz" | cut -d' ' -f1)
+sed "s/@version@/$version/; s/@sha256@/$sum/" packaging/PKGBUILD >"$out/PKGBUILD"
+(cd "$out" && makepkg --printsrcinfo >.SRCINFO)
+echo "$out: $name"

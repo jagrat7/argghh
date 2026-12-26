@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BLOOD ?= blood
 
-.PHONY: deps build test verify verify-quick fuzz install uninstall
+.PHONY: deps build test verify verify-quick fuzz package install uninstall
 
 deps:
 	$(BLOOD) pkg fetch
@@ -33,6 +33,10 @@ verify: build
 	scripts/verify/argghh-verify menus
 	scripts/verify/argghh-verify repos
 	scripts/verify/same-as-pacman
+
+# What a release and the AUR need, from the program that is already built. Not as root.
+package:
+	scripts/package
 
 install:
 	install -Dm755 build/argh $(DESTDIR)$(PREFIX)/bin/argh

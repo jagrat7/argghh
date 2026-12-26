@@ -23,6 +23,7 @@ jobs:
           - { name: fuzz, run: make fuzz, as: builder }
           - { name: everyday installs, run: "make build && scripts/verify/argghh-verify repos && install -m755 build/argh /usr/bin/argh && bash scripts/verify/everyday-steps", as: root }
           - { name: surprises, run: "make build && install -m755 build/argh /usr/bin/argh && bash scripts/verify/surprise-steps", as: root }
+          - { name: AUR package, run: "make build && chown -R builder . && runuser -u builder -- make package && bash scripts/verify/package-steps", as: root }
     steps:
       - name: Install tools
         run: |
