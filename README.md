@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="doc/images/logo-dark.webp">
-    <img src="doc/images/logo-light.webp" width="640" alt="ARGGHH in dripping blood, held up by a furious heart who shakes it and screams">
+    <source media="(prefers-color-scheme: dark)" srcset="doc/images/logo-dark.png">
+    <img src="doc/images/logo-light.png" width="640" alt="ARGGHH in dripping blood, held by a furious heart">
   </picture>
 </p>
 
