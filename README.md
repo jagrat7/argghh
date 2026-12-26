@@ -57,21 +57,21 @@ The build itself takes as long as ever. [All the timings, and why it is faster](
 
 ## Install
 
-You need an x86-64 Arch system and Blood 0.0.22. Newer versions of Blood can't build argghh yet.
+argghh is on the AUR as [`argghh-bin`](https://aur.archlinux.org/packages/argghh-bin), for x86-64. With an AUR helper:
 
 ```sh
-sudo pacman -S --needed git base-devel clang just
-
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh |
-  sh -s -- --version 0.0.22
-export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/jagrat7/argghh && cd argghh
-just build
-sudo just install
+yay -S argghh-bin
 ```
 
-To install without `sudo`, use `just install ~/.local` as the last step.
+Without one:
+
+```sh
+sudo pacman -S --needed git base-devel
+git clone https://aur.archlinux.org/argghh-bin.git && cd argghh-bin
+makepkg -si
+```
+
+After that, argh upgrades itself with everything else. You can also [build it from source](CONTRIBUTING.md#build-from-source).
 
 ## Coming from yay
 

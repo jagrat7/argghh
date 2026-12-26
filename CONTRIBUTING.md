@@ -1,9 +1,26 @@
 # Contributing
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer and [just](https://just.systems), then:
+## Build from source
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer and [just](https://just.systems). Newer versions of Blood can't build argghh yet.
 
 ```sh
-just build    # build/argh
+sudo pacman -S --needed git base-devel clang just
+
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh |
+  sh -s -- --version 0.0.22
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/jagrat7/argghh && cd argghh
+just build            # build/argh
+sudo just install     # or, without sudo: just install ~/.local
+```
+
+Before switching to the AUR package, run `sudo just uninstall` (or `just uninstall ~/.local`), or the old copy can run instead of the new one.
+
+## Check your changes
+
+```sh
 just test     # type check and unit tests
 just verify-quick   # broken input, failing servers, full disks, killed runs and sanitizers
 just fuzz     # random input, a few seconds per rule
