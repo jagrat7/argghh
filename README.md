@@ -57,13 +57,6 @@ The build itself takes as long as ever. [All the timings, and why it is faster](
 
 ## Install
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="doc/images/blood-dark.png">
-    <img src="doc/images/blood-light.png" width="260" alt="The heart drinks from a bag labelled Blood">
-  </picture>
-</p>
-
 You need an x86-64 Arch system and Blood 0.0.22. Newer versions of Blood can't build argghh yet.
 
 ```sh
