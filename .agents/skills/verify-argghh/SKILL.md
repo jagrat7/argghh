@@ -44,7 +44,7 @@ Read-only. It prints the versions, whether the build is newer than the sources, 
 | `argghh-verify repos` | `-Si` equals `pacman -Si` for every repository package | pacman |
 | `build-files [CASE..]` | Downloads of build files survive bad answers, interruptions and broken folders, against an AUR on this machine | git |
 | `same-as-pacman` | `-Q`, `-Ql`, `-Qo`, `-Sl` and `-Si` are pacman's to the byte, also on damaged databases. Random searches find what pacman finds | pacman |
-| `container-test` | Packages are really built, installed, upgraded and removed, with one question each | podman, network |
+| `container-test [STEPS..]` | Packages are really built, installed, upgraded and removed, with one question each | podman, network |
 | `argghh-verify bench` | Speed against yay and paru, taking turns | yay, paru, idle machine |
 | `blood test --seeds 300` | The rules in `src/*_tests.blood`, on random input. `simulation_tests` runs whole installs while somebody else changes the machine | |
 | `scripts/verify/completions` | Every command word, aliases too, completes the options its help lists | bash, or also fish and zsh |
@@ -52,7 +52,7 @@ Read-only. It prints the versions, whether the build is newer than the sources, 
 | `scripts/verify/fuzz [SECONDS] [WORD]` | No input breaks a parser or a property | |
 | `scripts/verify/sanitize` | Memory, threads and undefined behavior in native code | |
 
-`make verify-quick` runs the last three, and CI runs it on every push. Each command is in `scripts/verify/`. `install` and `menus` replace `sudo`, `pacman`, `makepkg` and `gpg` with `shims/record`, which writes down its arguments and does nothing else, and they run in a temporary home folder. They still clone from the AUR, and use `--review menus`, because yay has nothing to compare the single question with.
+`make verify-quick` runs these last ones except `fuzz`, which is `make fuzz`. CI runs both and the two container scripts on every pull request, each on its own machine, to stay under three minutes. Each command is in `scripts/verify/`. `install` and `menus` replace `sudo`, `pacman`, `makepkg` and `gpg` with `shims/record`, which writes down its arguments and does nothing else, and they run in a temporary home folder. They still clone from the AUR, and use `--review menus`, because yay has nothing to compare the single question with.
 
 **Never test an install by running `build/argh -S` on the host.** Use `install` or `container-test`.
 
@@ -60,7 +60,7 @@ Pick the features to check from [the feature map](../../../doc/features/README.m
 
 ## Evidence
 
-Everything goes to `build/verify/`: `read.json`, `install.json`, `menus.json`, `repos.json`, `bench.json` and `container.log`. Each JSON entry has the exact command, both outputs, both exit statuses and the recorded privileged commands.
+Everything goes to `build/verify/`: `read.json`, `install.json`, `menus.json`, `repos.json`, `bench.json`, `everyday-steps.log` and `surprise-steps.log`. Each JSON entry has the exact command, both outputs, both exit statuses and the recorded privileged commands.
 
 - Read the recorded commands, not only the word `same`. Two empty lists also match.
 - `same, but nothing was run` means both programs had nothing to do, such as `-Su` on an up-to-date system. It proves nothing about the feature.

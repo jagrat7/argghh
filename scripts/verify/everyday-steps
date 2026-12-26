@@ -1,0 +1,179 @@
+#!/bin/bash
+# Runs inside the container: everyday installs, upgrades and removals, and the keys at the question.
+. "$(dirname "$0")/container-common"
+
+echo "STEP repository package"
+as argh -S --noconfirm tree
+check "tree is installed explicitly" reason tree Explicitly
+as argh -S --noconfirm --asdeps extra/pv
+check "pv is installed as a dependency" reason pv dependency
+
+echo "STEP AUR package that is built here"
+asks 1 "an AUR package with repository dependencies takes one question" argh -S downgrade
+check "downgrade is installed from the AUR" bash -c 'pacman -Qmq | grep -x downgrade'
+check "its repository dependency came along as a dependency" reason fzf dependency
+check "it runs" downgrade --version
+
+echo "STEP upgrades and queries"
+as argh -Qu; as argh -Qua >/tmp/qua 2>&1
+check "nothing foreign is reported as outdated" test "$? $(wc -c </tmp/qua)" = "1 0"
+check "-Si answers for a repository package" as argh -Si tree
+check "-Ss marks the installed package" bash -c 'runuser -u tester -- env HOME=/home/tester argh -Ss --aur downgrade | grep -q Installed'
+
+echo "STEP local PKGBUILD"
+mkdir -p /home/tester/hello && cat >/home/tester/hello/PKGBUILD <<'P'
+pkgname=hello-argghh
+pkgver=1
+pkgrel=1
+arch=(any)
+license=(MIT)
+depends=(tree)
+package() { install -Dm644 /etc/hostname "$pkgdir/usr/share/hello-argghh/name"; }
+P
+chown -R tester /home/tester/hello
+as argh -Bi --noconfirm /home/tester/hello
+check "hello-argghh is installed" pacman -Q hello-argghh
+check "its files are there" test -f /usr/share/hello-argghh/name
+echo '# my edit' >>/home/tester/hello/PKGBUILD
+(cd /home/tester/hello && as git init -q . && dir=/home/tester/hello as git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x)
+as argh -B --noconfirm /home/tester/hello
+check "my uncommitted edit survived" grep -q 'my edit' /home/tester/hello/PKGBUILD
+
+echo "STEP one question"
+mkdir -p /home/tester/swap && cat >/home/tester/swap/PKGBUILD <<'P'
+pkgname=tree-swap
+pkgver=1
+pkgrel=1
+arch=(any)
+license=(MIT)
+provides=(tree)
+conflicts=(tree)
+makedepends=(figlet)
+package() { figlet hi | install -Dm644 /dev/stdin "$pkgdir/usr/share/tree-swap/hi"; }
+P
+chown -R tester /home/tester/swap
+asks 1 "replacing a package, with a make dependency, takes one question" argh -Bi /home/tester/swap
+check "the new package is in" pacman -Q tree-swap
+check "the old one is out" bash -c '! pacman -Qq | grep -qx tree'
+check "the make dependency was removed again" gone figlet
+as argh -R --noconfirm hello-argghh tree-swap; as argh -S --noconfirm tree
+as argh -Bi --noconfirm /home/tester/hello
+asks 1 "cleaning takes one question" argh -Sc
+rm -rf /var/cache/pacman/pkg/download-*
+asks 1 "cleaning everything takes one question" argh -Scc
+check "and pacman's cache is empty" bash -c '! ls /var/cache/pacman/pkg/*.zst'
+as argh -S --noconfirm --asdeps extra/pv
+
+echo "STEP the AUR can't be reached"
+cp /etc/hosts /tmp/hosts && echo '127.0.0.1 aur.archlinux.org' >>/etc/hosts
+as argh -S --noconfirm yay
+status=$?
+cat /tmp/hosts >/etc/hosts
+check "the install stops with a bad exit status" test "$status" != 0
+check "and no other package took its place" bash -c '! pacman -Qq | grep -q yay'
+
+echo "STEP upgrades from the AUR"
+old yay-bin downgrade
+as env ANSWERS=n EXIT=1 python3 "$questions" 1 argh -Su >/tmp/no 2>&1
+check "answering no stops with one question and a bad exit status" test $? = 0
+as argh -Su </dev/null >/dev/null 2>&1
+check "neither that nor having no terminal changes anything" bash -c 'test "$(pacman -Q yay-bin downgrade | grep -c " 0.1-1")" = 2'
+ANSWERS="1 y" asks 2 "one can be left out by its number" argh -Su
+check "only the other one is new" bash -c 'pacman -Q yay-bin | grep -q " 0.1-1" && pacman -Q downgrade | grep -qv " 0.1-1"'
+old downgrade
+asks 1 "upgrading two AUR packages takes one question" argh -Su
+check "both are new" bash -c 'test "$(pacman -Q yay-bin downgrade | grep -vc " 0.1-1")" = 2'
+as argh -R --noconfirm yay-bin
+
+echo "STEP running with sudo"
+pkg plain 1 'package() { :; }'
+as sudo argh -Bi --noconfirm /home/tester/p/plain </dev/null >/dev/null 2>&1
+check "the package is installed" pacman -Q plain
+check "the build ran as the user" test "$(stat -c %U /home/tester/p/plain/*.pkg.tar.*)" = tester
+check "and left nothing behind that belongs to root" test -z "$(find /home/tester/p /home/tester/.cache -user root)"
+
+echo "STEP plain-word commands"
+asks 1 "argh install takes one question" argh install lolcat
+check "and installs the package" reason lolcat Explicitly
+asks 1 "argh uninstall takes one question, like remove" argh uninstall lolcat
+check "and removes the package" gone lolcat
+check "and what only it needed" gone ruby-paint
+check "argh install --yes asks nothing" as env python3 "$questions" 0 argh install --yes figlet
+check "argh update runs" as argh update --yes --ignore oldpkg
+as argh remove --yes plain
+check "argh install takes a package file" as argh install --yes $(ls /home/tester/p/plain/*.pkg.tar.*)
+check "and installs it" pacman -Q plain
+check "argh build takes a folder" as argh build --yes /home/tester/hello
+as argh remove --yes figlet
+
+echo "STEP the keys that stop it"
+pacman -S --noconfirm cowsay >/dev/null 2>&1
+cat >/usr/local/bin/press <<'P'
+#!/usr/bin/env python3
+"""press KEYS COMMAND..: types these at the question. Prints how it ended, and whether the terminal is as it was."""
+import os, pty, signal, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+before, seen = termios.tcgetattr(fd), ""
+while "Press Enter to remove: " not in seen: seen += os.read(fd, 65536).decode(errors="replace")
+if sys.argv[1] == "TERM": os.kill(pid, signal.SIGTERM)
+else: os.write(fd, sys.argv[1].encode().decode("unicode_escape").encode())
+time.sleep(0.5)
+gone, status = os.waitpid(pid, os.WNOHANG)
+if not gone: os.kill(pid, 9); print("still waiting"); sys.exit(1)
+after = termios.tcgetattr(fd)
+print("signal", os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0, "code", os.waitstatus_to_exitcode(status), "same terminal", before == after)
+P
+chmod +x /usr/local/bin/press
+stops() { check "$1" bash -c 'set -o pipefail; runuser -u tester -- env HOME=/home/tester press "$1" argh remove cowsay | tee /dev/stderr | grep -qF "$2"' x "$2" "$3"; check "and nothing was removed" pacman -Q cowsay; }
+stops "Escape" '\x1b' 'signal 2 code -2 same terminal True'
+stops "Escape after a letter" 'y\x1b' 'signal 2 code -2 same terminal True'
+stops "an arrow key" '\x1b[A' 'signal 2 code -2 same terminal True'
+stops "Ctrl+C" '\x03' 'signal 2 code -2 same terminal True'
+stops "kill" TERM 'signal 15 code -15 same terminal True'
+stops "n" 'n\n' 'signal 0 code 1 same terminal True'
+cat >/usr/local/bin/press-later <<'P'
+#!/usr/bin/env python3
+"""Ctrl+Z at the question, and then `kill` from the shell. Fails when argh is still there."""
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0: os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+seen = ""
+def until(text, seconds=20):
+    global seen
+    end = time.monotonic() + seconds
+    while text not in seen and time.monotonic() < end:
+        if select.select([fd], [], [], 0.2)[0]: seen += os.read(fd, 65536).decode(errors="replace")
+    ok = text in seen
+    seen = seen.split(text, 1)[-1]
+    return ok
+os.write(fd, b"argh remove cowsay\n")
+steps = [until("Press Enter to remove: ")]
+os.write(fd, b"\x1a"); steps.append(until("Stopped"))
+os.write(fd, b"kill %1; sleep 1; echo left:$(pgrep -xc argh):\n"); steps.append(until("left:0:"))
+print(steps); os.kill(pid, 9)
+sys.exit(0 if all(steps) else 1)
+P
+chmod +x /usr/local/bin/press-later
+check "Ctrl+Z and then kill" runuser -u tester -- env HOME=/home/tester press-later
+
+pacman -S --noconfirm cowsay >/dev/null 2>&1; for d in /var/lib/pacman/local/cowsay-*; do sed -i '/^%VERSION%$/{n;s/.*/999:1-1/}' "$d/desc"; mv "$d" /var/lib/pacman/local/cowsay-999:1-1; done
+asks 1 "going back to older versions, written in two ways, takes one question" argh -Su --sysupgrade --repo; cp /tmp/check /tmp/shown
+check "and shows them" grep -q "cowsay-3" /tmp/shown
+pacman -R --noconfirm cowsay >/dev/null
+
+echo "STEP a build that fails"
+mkdir -p /home/tester/broken && printf 'pkgname=broken-argghh\npkgver=1\npkgrel=1\narch=(any)\nbuild() { false; }\npackage() { :; }\n' >/home/tester/broken/PKGBUILD
+chown -R tester /home/tester/broken
+check "a failed build is reported with a bad exit status" bash -c '! runuser -u tester -- env HOME=/home/tester argh -Bi --noconfirm /home/tester/broken'
+check "and nothing was installed" gone broken-argghh
+
+echo "STEP removal and cleaning"
+as argh -R --noconfirm hello-argghh; check "hello-argghh is gone" gone hello-argghh
+as argh -Rns --noconfirm downgrade; check "downgrade is gone" gone downgrade
+as argh -Yc --noconfirm; check "pv, which nothing needs, is gone" gone pv
+check "tree, which was asked for, stays" pacman -Q tree
+as argh -Sc --noconfirm --aur; check "AUR build folders are gone" test ! -e /home/tester/.cache/argh/downgrade
+as argh -Syu --noconfirm; check "a full system upgrade leaves nothing to do" bash -c '! pacman -Qu'
+finish

@@ -1,0 +1,170 @@
+#!/bin/bash
+# Runs inside the container: what argh does when something is not as the plan said, and when sudo wants a password.
+. "$(dirname "$0")/container-common"
+
+echo "STEP removals nobody mentioned"
+pkg oldpkg 1 'package() { :; }'
+pkg newpkg 2 'replaces=(oldpkg); package() { :; }'
+pkg newtwin 2 'replaces=(oldpkg); package() { :; }'
+pkg victim 1 'package() { :; }'
+pkg sneaky 1 'makedepends=(figlet); package() { eval "conflicts=(victim)"; }'
+as argh -Bi --noconfirm /home/tester/p/oldpkg; as argh -Bi --noconfirm /home/tester/p/victim
+mkdir -p /srv/mine
+for name in newpkg newtwin; do (dir=/home/tester/p/$name as makepkg -f >/dev/null 2>&1; cp /home/tester/p/$name/$name-*.pkg.tar.* /srv/mine/); done
+repo-add -q /srv/mine/mine.db.tar.gz /srv/mine/*.pkg.tar.* >/dev/null
+mkdir -p /srv/older && cp /home/tester/p/oldpkg/oldpkg-*.pkg.tar.* /srv/older/ && repo-add -q /srv/older/older.db.tar.gz /srv/older/*.pkg.tar.* >/dev/null
+printf '[older]\nSigLevel = Never\nUsage = Sync Search\nServer = file:///srv/older\n' >>/etc/pacman.conf # still has oldpkg, but must not count for upgrades
+printf '[mine]\nSigLevel = Never\nServer = file:///srv/mine\n' >>/etc/pacman.conf && pacman -Sy >/dev/null 2>&1
+as env ANSWERS=n python3 "$questions" 1 argh -Su >/tmp/swap 2>&1
+check "a replacement is on the screen" grep -q 'oldpkg will be removed. The repositories replace it with newpkg' /tmp/swap
+check "no is the default for it" grep -q 'Type y to continue' /tmp/swap
+check "and answering no keeps the old package" pacman -Q oldpkg
+as env ANSWERS="2 n" python3 "$questions" 2 argh -Su >/tmp/swap 2>&1
+check "with one replacement skipped, the other is still on the screen" bash -c 'sed "1,/numbers to skip: 2/d" /tmp/swap | grep -E "replace it with new(pkg|twin)"'
+check "and still nothing happened" pacman -Q oldpkg
+asks 1 "accepting both takes one question" argh -Su
+check "and swaps the packages" bash -c 'pacman -Q newpkg newtwin && ! pacman -Q oldpkg'
+as env ANSWERS="y n" python3 "$questions" 2 argh -Bi /home/tester/p/sneaky >/tmp/sneaky 2>&1
+check "a conflict added while packaging is noticed" grep -q 'did not mention' /tmp/sneaky
+check "and pacman asks about it" grep -q 'asked 2: .*Remove victim' /tmp/sneaky
+check "and never removes a package silently" pacman -Q victim
+
+pkg leftover 1 'package() { :; }'
+pkg newlib 1 'package() { :; }'
+pkg buildtool 1 'depends=(leftover newlib); package() { :; }'
+pkg built 1 'makedepends=(buildtool); package() { :; }'
+for name in leftover newlib buildtool; do (dir=/home/tester/p/$name as makepkg -fd >/dev/null 2>&1; cp /home/tester/p/$name/$name-*.pkg.tar.* /srv/mine/); done
+repo-add -q /srv/mine/mine.db.tar.gz /srv/mine/*.pkg.tar.* >/dev/null; pacman -Sy >/dev/null 2>&1
+pacman -S --noconfirm --asdeps leftover >/dev/null 2>&1
+asks 1 "building with a make dependency takes one question" argh -Bi /home/tester/p/built
+check "and installs the package" pacman -Q built
+check "the make dependency and what it brought along are gone" bash -c '! pacman -Q buildtool && ! pacman -Q newlib'
+check "an old dependency nobody needs, which wasn't mentioned, stays" pacman -Q leftover
+
+echo "STEP things that change after the plan was made"
+add_repo() { cp /home/tester/p/$1/$1-*.pkg.tar.* /srv/mine/ && repo-add -q /srv/mine/mine.db.tar.gz /srv/mine/*.pkg.tar.* >/dev/null; }
+pkg bystander 1 'package() { :; }'; pkg heir 2 'replaces=(bystander); package() { :; }'
+make_pkg bystander; make_pkg heir; add_repo heir; pacman -Sy >/dev/null 2>&1
+bystander=$(ls /home/tester/p/bystander/*.pkg.tar.*)
+pkg fresh 1 'package() { :; }'; make_pkg fresh; mv /home/tester/p/fresh/fresh-1-*.pkg.tar.* /srv/; fresh() { pacman -U --noconfirm /srv/fresh-1-*.pkg.tar.* >/dev/null 2>&1; }; fresh
+pkg fresh 2 'package() { :; }'; make_pkg fresh; add_repo fresh; pacman -Sy >/dev/null 2>&1
+old downgrade
+as env MEANWHILE="sudo pacman -U --noconfirm $bystander" ANSWERS="y n n n n" EXIT=1 python3 "$questions" 2 argh -Su >/tmp/late 2>&1
+check "a package installed while the question waits makes pacman ask" grep -q 'databases changed after you agreed' /tmp/late
+check "and it is not replaced silently" pacman -Q bystander
+pacman -R --noconfirm bystander >/dev/null 2>&1
+old downgrade
+fresh
+cat >/usr/local/bin/busy-pacman <<P
+#!/bin/bash
+# Another pacman that is running when the answer comes, and installs something before it is done.
+touch /var/lib/pacman/db.lck
+(sleep 2; unlink /var/lib/pacman/db.lck; pacman -U --noconfirm $bystander) >/dev/null 2>&1 &
+P
+chmod +x /usr/local/bin/busy-pacman
+as env MEANWHILE="sudo setsid busy-pacman" ANSWERS="y n n n n" EXIT=1 python3 "$questions" 2 argh -Su >/tmp/busy 2>&1
+check "what a pacman that was still running installed makes pacman ask" bash -c 'grep -q "Waiting" /tmp/busy && grep -q "databases changed after you agreed" /tmp/busy'
+check "and it is not replaced silently either" pacman -Q bystander
+pacman -R --noconfirm bystander >/dev/null 2>&1
+old downgrade
+fresh
+pacman -Q heir >/dev/null 2>&1 && pacman -R --noconfirm heir >/dev/null 2>&1
+pacman -U --noconfirm $bystander >/dev/null 2>&1
+repo-remove -q /srv/mine/mine.db.tar.gz heir >/dev/null; pacman -Sy >/dev/null 2>&1
+cat >/usr/local/bin/late-pacman <<'P'
+#!/bin/bash
+# Refreshes the databases just before argh asks pacman for its plan. -Sy would skip a database that changed within a second.
+if [[ " $* " == *" -p "* && ! -e /tmp/refreshed ]]; then touch /tmp/refreshed; sudo sh -c 'repo-add -q /srv/mine/mine.db.tar.gz /srv/mine/heir-*.pkg.tar.*; pacman -Syy' >/dev/null 2>&1; fi
+exec pacman "$@"
+P
+chmod +x /usr/local/bin/late-pacman
+as env ANSWERS="y n n n n" EXIT=1 python3 "$questions" 2 argh -Su --pacman /usr/local/bin/late-pacman >/tmp/early 2>&1
+check "databases refreshed while the plan is made are noticed" test -e /tmp/refreshed -a -n "$(grep 'needs a decision from you' /tmp/early)"
+check "and nothing is replaced silently" pacman -Q bystander
+pacman -R --noconfirm bystander >/dev/null 2>&1; as argh -Su --noconfirm >/dev/null 2>&1
+
+pkg overtaken 2 'package() { :; }'; make_pkg overtaken; mkdir -p /tmp/newer && cp /home/tester/p/overtaken/overtaken-2-*.pkg.tar.* /tmp/newer/
+pkg overtaken 1 'build() { sudo pacman -U --noconfirm /tmp/newer/overtaken-2-*.pkg.tar.*; }; package() { :; }'
+as env ANSWERS="y n n" EXIT=1 python3 "$questions" 2 argh -Bi /home/tester/p/overtaken >/tmp/overtaken 2>&1
+check "a newer version installed during the build makes pacman ask" grep -q 'overtaken-2-1 was installed meanwhile' /tmp/overtaken
+check "and it stays" bash -c 'pacman -Q overtaken | grep -q " 2-1"'
+pacman -R --noconfirm overtaken >/dev/null 2>&1
+
+old downgrade
+as env MEANWHILE='echo "touch /tmp/pwned" >>~/.cache/argh/downgrade/PKGBUILD' ANSWERS=y EXIT=1 python3 "$questions" 1 argh -Su >/tmp/swapped 2>&1
+check "a PKGBUILD changed after the answer is not built" grep -q 'changed after you agreed to them' /tmp/swapped
+check "or run" bash -c '! test -e /tmp/pwned && pacman -Q downgrade | grep -q " 0.1-1"'
+as git -C /home/tester/.cache/argh/downgrade checkout -q PKGBUILD
+mkdir -p /home/tester/.config/argh && cat >/home/tester/.config/argh/init.lua <<'P'
+yay.create_autocmd("AURPostDownload", { callback = function(event)
+  local f = io.open(os.getenv("HOME") .. "/.cache/argh/downgrade/PKGBUILD", "a"); f:write("# patched\n"); f:close()
+end })
+P
+chown -R tester /home/tester/.config
+as env ANSWERS="y n" EXIT=1 python3 "$questions" 2 argh -Su >/tmp/hooked 2>&1
+check "changes by the user's own hook are shown and asked about" grep -q '+# patched' /tmp/hooked
+check "and refused with a no" bash -c 'pacman -Q downgrade | grep -q " 0.1-1"'
+as git -C /home/tester/.cache/argh/downgrade checkout -q PKGBUILD
+asks 2 "or built with a yes" argh -Su
+check "and then installed" bash -c 'pacman -Q downgrade | grep -qv " 0.1-1"'
+cat >/home/tester/.config/argh/init.lua <<'P'
+yay.opt.pkgbuild_repos = { own = { url = "file:///home/tester/repo" } }
+P
+mkdir -p /home/tester/repo/moving /home/tester/repo/fixed
+printf 'pkgname=moving\npkgver=1\npkgrel=3\narch=(any)\nlicense=(MIT)\ndepends=(figlet)\npkgver() { echo 2.r5.gabc; }\npackage() { :; }' >/home/tester/repo/moving/PKGBUILD # no line break at the end
+printf 'pkgname=fixed\npkgver=1\npkgrel=1\narch=(any)\nlicense=(MIT)\npackage() { :; }\n' >/home/tester/repo/fixed/PKGBUILD
+chown -R tester /home/tester/repo; for d in moving fixed; do as sh -c "cd /home/tester/repo/$d && makepkg --printsrcinfo >.SRCINFO"; done
+asks 1 "a package that finds its version while building takes one question" argh -S own/moving
+check "and is installed with the new version" bash -c 'pacman -Q moving | grep -q "2.r5.gabc-1"'
+cat >>/home/tester/.config/argh/init.lua <<'P'
+yay.create_autocmd("AURPostDownload", { callback = function(event)
+  local f = io.open("/home/tester/repo/fixed/PKGBUILD", "a"); f:write("# patched\n"); f:close()
+end })
+P
+as env ANSWERS="y n" EXIT=1 python3 "$questions" 2 argh -S own/fixed >/tmp/fixed 2>&1
+check "a hook's changes are shown outside Git too" grep -q '^# patched' /tmp/fixed
+check "and can be refused" gone fixed
+as argh -Rns --noconfirm moving >/dev/null 2>&1
+as git -C /home/tester/repo init -q; as git -C /home/tester/repo add fixed; as git -C /home/tester/repo -c user.name=t -c user.email=t@t commit -qm x
+as sh -c 'echo "post_install() { :; }" >/home/tester/repo/fixed/hidden.install'
+as env ANSWERS=n EXIT=1 python3 "$questions" 1 argh -S own/fixed >/tmp/hidden 2>&1
+check "an install script that Git doesn't know is on the screen" grep -q 'hidden.install, which' /tmp/hidden
+rm -r /home/tester/.config/argh
+
+pkg liar 9.9 'makedepends=(figlet); package() { :; }'
+as sh -c 'cd /home/tester/p/liar && makepkg --printsrcinfo | sed "s/pkgver = 9.9/pkgver = 1/" >.SRCINFO'
+pkg top 1 'depends=(liar); package() { :; }'
+as env ANSWERS="y n" EXIT=1 python3 "$questions" 2 argh -Bi /home/tester/p/liar /home/tester/p/top >/tmp/liar 2>&1
+check "another version than the screen had makes pacman ask" grep -q 'liar-9.9-1, which is not what' /tmp/liar
+check "a no to pacman ends the install, without asking again" bash -c 'grep -q "asked 2:" /tmp/liar && ! pacman -Q liar && ! pacman -Q top'
+as argh -Rns --noconfirm figlet >/dev/null 2>&1
+
+echo "STEP sudo with a password"
+echo 'tester:right' | chpasswd; echo 'tester ALL=(ALL) ALL' >/etc/sudoers.d/tester
+typed() { as env EXIT="$1" python3 - "$2" argh -Bi /home/tester/p/built <<'P'
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0: os.execvp(sys.argv[2], sys.argv[2:])
+seen, at, asked, end = "", 0, 0, time.monotonic() + 90
+while time.monotonic() < end:
+    if select.select([fd], [], [], 0.4)[0]:
+        try: seen += os.read(fd, 65536).decode(errors="replace")
+        except OSError: break
+        continue
+    tail = seen[at:]
+    if "password for" in tail: asked += 1; at = len(seen); os.write(fd, sys.argv[1].encode() + b"\n")
+    elif " to continue" in tail: at = len(seen); os.write(fd, b"y\n")
+code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+print(seen, f"passwords typed: {asked}, exit {code}")
+P
+}
+as argh -R --noconfirm built </dev/null >/dev/null 2>&1; pacman -R --noconfirm built >/dev/null 2>&1
+typed 1 wrong >/tmp/wrong 2>&1
+check "a wrong password ends the install after three tries" grep -q 'passwords typed: 3, exit 1' /tmp/wrong
+check "and nothing is installed" gone built
+faillock --user tester --reset # three wrong passwords lock the account for ten minutes
+typed 0 right >/tmp/right 2>&1
+check "the right one is asked for once" grep -q 'passwords typed: 1, exit 0' /tmp/right
+check "and installs the package" pacman -Q built
+echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+finish
