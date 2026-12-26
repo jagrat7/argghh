@@ -30,14 +30,6 @@ See [all commands](doc/commands.md), or run `argh help`. pacman's and yay's flag
   </picture>
 </p>
 
-```
-AUR Explicit (1): paru-2.2.1-1
-Sync Make Dependency (1): rust-1:1.100.1-1
-Only needed to build, removed afterwards: rust
-:: Build files of paru: not approved before
-:: Press Enter to continue:
-```
-
 Packages, build files, conflicts and PGP keys are all on one screen, and you answer once. Escape or Ctrl+C stops. argghh asks something else only when it can't know the answer:
 
 - which package you meant, when several provide the name you typed
