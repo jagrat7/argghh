@@ -1,0 +1,181 @@
+/// PKGBUILD repositories the user configured in `init.lua`. Their packages come before the AUR's.
+namespace argghh.pkgrepo
+
+pub struct Source {
+    name: str
+    url: str
+    depth: u64 = 3
+}
+
+pub struct Entry {
+    repo: str
+    dir: str
+    info: argghh.srcinfo.Srcinfo
+}
+
+pub struct Index { entries: Vec<Entry> = [] }
+
+priv fn bare(url: str) -> str { if url.starts_with("git+") { url[4..].clone() } else { url.clone() } }
+
+priv fn is_scp(url: str) -> bool {
+    let u = bare(url)
+    if u.starts_with("/") || u.contains("://") || u.contains("::") { return false }
+    let colon = u.find(":") catch { NotFound { .. } => return false }
+    let slash = u.find("/") catch { NotFound { .. } => u.len() }
+    colon > 0 && colon + 1 < u.len() && colon < slash
+}
+
+priv fn is_git(url: str) -> bool {
+    let u = bare(url)
+    for scheme in ["https://", "ssh://", "file://"] { if u.starts_with(scheme) { return true } }
+    if u.contains("://") || u.contains("::") { return false }
+    is_scp(u) || u.ends_with(".git")
+}
+
+/// Refuses names that could leave the cache folder and URLs that aren't protected in transit.
+pub fn check(sources: Vec<Source>) fails { argghh.app.Stop } {
+    for i in 0..sources.len() {
+        let name = sources[i].name.clone()
+        let url = sources[i].url.clone()
+        if !argghh.dep.is_safe_name(name) {
+            fail argghh.app.stop("invalid PKGBUILD repository name \"$name\"")
+        }
+        for j in 0..i { if sources[j].name == name { fail argghh.app.stop("duplicate PKGBUILD repository name \"$name\"") } }
+        if url == "" { fail argghh.app.stop("PKGBUILD repository \"$name\" has no url") }
+        if bare(url).starts_with("-") { fail argghh.app.stop("PKGBUILD repository \"$name\" has an invalid url \"$url\"") }
+        let u = bare(url)
+        if u.contains("://") {
+            if !u.starts_with("https://") && !u.starts_with("ssh://") && !u.starts_with("file:///") {
+                fail argghh.app.stop("PKGBUILD repository \"$name\" uses an insecure or unsupported url \"$url\"")
+            }
+        } else if !url.starts_with("/") && !is_scp(url) {
+            fail argghh.app.stop("PKGBUILD repository \"$name\" url \"$url\" must be absolute")
+        }
+    }
+}
+
+priv fn scan(dir: str, depth: u64, level: u64, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind == .File && e.name == "PKGBUILD" { found.push(dir.clone()) }
+        if e.kind == .Dir && level < depth && !e.name.starts_with(".") { scan(path, depth, level + 1, mut found)? }
+    }
+}
+
+priv fn checkout(mut a: argghh.app.App, s: Source, refresh: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    if s.url.starts_with("file://") { return s.url[7..].clone() }
+    if !is_git(s.url) { return s.url.clone() }
+    let cache = std.path.join(a.cfg.text("buildDir"), ".pkgbuild-repos")
+    let name = argghh.names.PkgName.check(s.name)?
+    let dir = name.folder_in(cache)
+    let present = std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false
+    if present && !refresh { return dir }
+    if argghh.app.capture(a.as_user(["mkdir", "-p", "--", cache.clone()], ""), "").code != 0 { fail argghh.app.stop("could not create $cache") }
+    if present { let _ = a.git(dir, ["remote", "set-url", "--", "origin", bare(s.url)]) }
+    let _ = argghh.fetch.repository(a, bare(s.url), name, cache, false, []) catch {
+        argghh.app.Stop { message, .. } => {
+            if !present { fail argghh.app.stop(message) }
+            a.out.warn("pkgbuild repo ${s.name}: using existing checkout: $message")
+            false
+        }
+    }
+    dir
+}
+
+pub fn load(mut a: argghh.app.App, refresh: bool) -> Index needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    let index = Index {}
+    if !a.cfg.mode.has_aur() { return index }
+    for s in a.sources.clone() {
+        let root = checkout(mut a, s, refresh)?
+        let dirs: Vec<str> = []
+        scan(root, s.depth, 0, mut dirs) catch {
+            std.sys.IoError { .. } => fail argghh.app.stop("error loading PKGBUILD repositories: scanning \"${s.name}\" failed")
+        }
+        for dir in dirs {
+            let info = argghh.srcinfo.read(dir) catch {
+                argghh.app.Stop { message, .. } => {
+                    a.out.warn("pkgbuild repo ${s.name}: skipping $dir: $message")
+                    continue
+                }
+            }
+            index.entries.push(Entry { repo: s.name.clone(), dir: dir.clone(), info })
+        }
+    }
+    index
+}
+
+/// The entry that builds a package called exactly `name`.
+pub fn Index.package(x: Index, name: str) -> Option<u64> {
+    for i in 0..x.entries.len() { if x.entries[i].info.packages.any({ p => p.name == name }) { return .Some(i) } }
+    .None
+}
+
+/// The entry for a package name, a package base or something provided, tried in that order.
+pub fn Index.get(x: Index, name: str) -> Option<u64> {
+    if x.package(name) is .Some(i) { return .Some(i) }
+    for i in 0..x.entries.len() { if x.entries[i].info.base == name { return .Some(i) } }
+    for i in 0..x.entries.len() {
+        for p in x.entries[i].info.packages {
+            for given in p.list("provides") { if argghh.dep.parse(given.value).name == name { return .Some(i) } }
+        }
+    }
+    .None
+}
+
+pub struct Owned {
+    target: str
+    entry: Entry
+}
+
+/// Removes `repo/name` targets that name one of these repositories, and answers them.
+pub fn take_named(x: Index, mut targets: Vec<str>) -> Vec<Owned> {
+    let taken: Vec<Owned> = []
+    let rest: Vec<str> = []
+    for t in targets {
+        let parts = argghh.dep.split_repo(t)
+        let found = x.get(argghh.dep.parse(parts.1).name)
+        if found is .Some(i) && x.entries[i].repo == parts.0 {
+            taken.push(Owned { target: parts.1.clone(), entry: x.entries[i].clone() })
+        } else {
+            rest.push(t.clone())
+        }
+    }
+    targets = move rest
+    taken
+}
+
+pub fn take_unnamed(x: Index, mut targets: Vec<str>, exact: bool) -> Vec<Owned> {
+    let taken: Vec<Owned> = []
+    let rest: Vec<str> = []
+    for t in targets {
+        let name = argghh.dep.parse(t).name
+        let found: Option<u64> = if t.contains("/") { .None } else if exact { x.package(name) } else { x.get(name) }
+        if found is .Some(i) {
+            taken.push(Owned { target: t.clone(), entry: x.entries[i].clone() })
+        } else {
+            rest.push(t.clone())
+        }
+    }
+    targets = move rest
+    taken
+}
+
+/// The packages of `entry` that satisfy `target`. Naming the base alone selects all of them.
+pub fn Entry.select(e: Entry, target: str, arches: Vec<str>) -> Vec<argghh.aur.Pkg> {
+    let all = e.info.as_packages(arches)
+    let dep = argghh.dep.parse(target)
+    let kept: Vec<argghh.aur.Pkg> = []
+    for p in all { if dep.met_by_aur(p) { kept.push(p.clone()) } }
+    if kept.len() == 0 && target == e.info.base { return all }
+    kept
+}
+
+pub fn print(mut a: argghh.app.App, o: Owned, more: bool) needs { std.sys.Stdio } {
+    let packages = o.entry.select(o.target, a.conf.architectures)
+    if packages.len() == 0 { a.out.error("No PKGBUILD repository package found for ${o.target}") }
+    for p in packages {
+        argghh.info.print_common(mut a, o.entry.repo, p)
+        if more { a.out.line("${argghh.term.pad_right("Package Base", 30)}: ${p.base}") }
+        a.out.line("")
+    }
+}

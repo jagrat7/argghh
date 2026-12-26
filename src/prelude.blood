@@ -1,0 +1,161 @@
+/// The Lua side of `init.lua`: the `yay` table, and the parts of `io`, `os` and `require` hooks rely on.
+namespace argghh.prelude
+
+pub const SOURCE: str = r##"
+yay = { opt = {}, log = {} }
+argh = yay
+package = { loaded = {} }
+__modules, __hooks = {}, {}
+
+local events = { AURPreInstall = true, AURPostDownload = true, UpgradeSelect = true, PostInstall = true,
+  SearchFilter = true, RenderAUR = true, RenderSync = true }
+
+function yay.create_autocmd(event, opts)
+  if type(event) ~= "string" then error("bad argument #1 to 'create_autocmd' (string expected)") end
+  if not events[event] then error("unsupported event \"" .. event .. "\"") end
+  if type(opts) ~= "table" then error("bad argument #2 to 'create_autocmd' (table expected)") end
+  if type(opts.callback) ~= "function" then error("callback must be a function") end
+  if opts.desc ~= nil and type(opts.desc) ~= "string" then error("desc must be a string") end
+  __hooks[event] = __hooks[event] or {}
+  table.insert(__hooks[event], opts.callback)
+end
+
+function yay.abort(message) error({ abort = tostring(message) }) end
+
+for _, level in ipairs({ "debug", "info", "warn", "error" }) do
+  yay.log[level] = function(...)
+    local words = {}
+    for i = 1, select("#", ...) do words[i] = tostring((select(i, ...))) end
+    __log(level, table.concat(words, (level == "warn" or level == "error") and "" or " "))
+  end
+end
+
+function require(name)
+  if package.loaded[name] ~= nil then return package.loaded[name] end
+  local load = __modules[name]
+  if not load then error("module '" .. name .. "' not found") end
+  local result = load(name)
+  if result == nil then result = true end
+  package.loaded[name] = result
+  return result
+end
+
+os = {
+  getenv = function(name) return __env(name) end,
+  time = function() return __time() end,
+  clock = function() return __time() end,
+  date = function(format, when) return __date(format or "%c", when or __time()) end,
+  remove = function(path) return __remove(path) end,
+  rename = function(from, to) return __rename(from, to) end,
+  execute = function(command) local _, code = __shell(command, true) return code end,
+}
+
+local File = {}
+File.__index = File
+
+function File:read(what)
+  what = what or "*l"
+  if what == "*a" or what == "a" then
+    local rest = self.text:sub(self.at)
+    self.at = #self.text + 1
+    return rest
+  end
+  if self.at > #self.text then return nil end
+  if type(what) == "number" then
+    local part = self.text:sub(self.at, self.at + what - 1)
+    self.at = self.at + what
+    return part
+  end
+  local stop = self.text:find("\n", self.at, true) or #self.text + 1
+  local line = self.text:sub(self.at, stop - 1)
+  self.at = stop + 1
+  if what == "*n" or what == "n" then return tonumber(line) end
+  return line
+end
+
+function File:lines() return function() return self:read("*l") end end
+
+function File:write(...)
+  for i = 1, select("#", ...) do self.out[#self.out + 1] = tostring((select(i, ...))) end
+  return self
+end
+
+function File:flush()
+  if self.out and #self.out > 0 then
+    __write(self.path, table.concat(self.out), true)
+    self.out = {}
+  end
+  return true
+end
+
+function File:close() return self:flush() end
+
+io = {
+  open = function(path, mode)
+    mode = mode or "r"
+    if mode:sub(1, 1) == "r" then
+      local text = __read(path)
+      if not text then return nil, path .. ": No such file or directory", 2 end
+      return setmetatable({ text = text, at = 1 }, File)
+    end
+    if not __write(path, "", mode:sub(1, 1) == "a") then return nil, path .. ": Permission denied", 13 end
+    return setmetatable({ path = path, out = {} }, File)
+  end,
+  lines = function(path) return assert(io.open(path)):lines() end,
+  write = function(...) for i = 1, select("#", ...) do __print(tostring((select(i, ...)))) end end,
+  popen = function(command) return setmetatable({ text = (__shell(command, false)), at = 1 }, File) end,
+}
+
+-- Each filter gets what the one before it kept, and can only drop or reorder.
+local function chain(value)
+  local active = value.data.results
+  for _, callback in ipairs(__hooks.SearchFilter or {}) do
+    local shown = {}
+    for i, entry in ipairs(active) do
+      shown[i] = {}
+      for key, field in pairs(entry) do shown[i][key] = field end
+    end
+    local result = callback({ event = value.event, data = { results = shown } })
+    if result ~= nil then
+      if type(result) ~= "table" then error("callback must return nil or a table, got " .. type(result)) end
+      local known, seen, kept = {}, {}, {}
+      for _, entry in ipairs(active) do known[entry.source .. "/" .. entry.name] = entry end
+      for _, entry in ipairs(result) do
+        if type(entry) ~= "table" then error("each result must be a table") end
+        if type(entry.source) ~= "string" then error("result source must be a string") end
+        if type(entry.name) ~= "string" then error("result name must be a string") end
+        local ref = entry.source .. "/" .. entry.name
+        if not known[ref] then error("unknown search result " .. ref) end
+        if not seen[ref] then
+          seen[ref] = true
+          kept[#kept + 1] = known[ref]
+        end
+      end
+      active = kept
+    end
+  end
+  return { results = { { value = active } } }
+end
+
+function __run(event, value)
+  if event == "SearchFilter" then
+    local ok, result = pcall(chain, value)
+    if ok then return result end
+    return { problem = type(result) == "table" and result.abort or tostring(result) }
+  end
+  local results = {}
+  for _, callback in ipairs(__hooks[event] or {}) do
+    local ok, result = pcall(callback, value)
+    if not ok then
+      if type(result) == "table" and result.abort then return { problem = result.abort } end
+      return { problem = tostring(result) }
+    end
+    if result ~= nil then results[#results + 1] = { value = result } end
+  end
+  return { results = results }
+end
+
+function __registered(event) return __hooks[event] ~= nil end
+
+function __options() return yay.opt end
+"##

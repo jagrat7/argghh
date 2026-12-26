@@ -1,0 +1,274 @@
+namespace argghh.search
+
+@derive(Copy, Eq)
+pub enum Style { Menu, Full, Names }
+
+pub enum Origin {
+    Repo { pkg: argghh.db.Ref }
+    Aur { pkg: argghh.aur.Pkg }
+}
+
+pub struct Hit {
+    source: str
+    name: str
+    base: str
+    score: f64
+    votes: i64
+    popularity: f64
+    submitted: i64
+    modified: i64
+    origin: Origin
+}
+
+pub fn is_literal(term: str) -> bool {
+    let special: [u8] = ".[]{}()\\*+?^$$|"
+    let bytes: [u8] = term
+    !bytes.any({ b => special.any({ s => s == b }) })
+}
+
+priv fn search_repo(r: argghh.db.Repos, repo: u64, terms: Vec<str>) -> Vec<u64> needs { argghh.net.C } {
+    if r.size(repo) == 0 { return [] }
+    let d = r.data(repo)
+    if terms.len() == 0 { return [i for i in 0..r.size(repo)] }
+    let kept: Option<Vec<u64>> = .None
+    for term in terms {
+        let hits: Vec<u64> = if is_literal(term) && term != "" {
+            argghh.db.search_literal(d, std.text.lower(term))
+        } else {
+            search_pattern(r, repo, term)
+        }
+        kept = match kept {
+            .Some(old) => .Some([i for i in old if (try hits.binary_search(i)).is_ok()]),
+            .None => .Some(move hits),
+        }
+    }
+    kept ?? []
+}
+
+/// The slow path for terms that are regular expressions, matched line by line as libalpm does. A name also matches
+/// when it contains the term as it is.
+priv fn search_pattern(r: argghh.db.Repos, repo: u64, term: str) -> Vec<u64> needs { argghh.net.C } {
+    let .Some(pattern) = argghh.pattern.compile(term) else { return [] }
+    defer argghh.pattern.close(move pattern)
+    let plain = std.text.lower(term)
+    let hits: Vec<u64> = []
+    for at in 0..r.size(repo) {
+        let text = r.bytes(argghh.db.Ref { repo, at }, argghh.db.HAYSTACK)
+        let from: u64 = 0
+        while from < text.len() {
+            let eol = text.find_byte(from, text.len(), '\n')
+            // A package without groups has an empty line for them.
+            if (eol > from && pattern.matches(text[from..eol])) || (from == 0 && text.find(0, eol, plain) < eol) {
+                hits.push(at)
+                break
+            }
+            from = eol + 1
+        }
+    }
+    hits
+}
+
+priv fn has_symbol(term: str) -> bool {
+    let symbols = "$$+<=>^`|~"
+    for i in 0..symbols.len() { if term.contains(symbols[i..i + 1].clone()) { return true } }
+    false
+}
+
+priv fn aur_matches(pkg: argghh.aur.Pkg, terms: Vec<str>) -> bool {
+    if terms.len() <= 1 { return true }
+    let name = std.text.lower(pkg.name)
+    let description = std.text.lower(pkg.description)
+    for term in terms {
+        let t = std.text.lower(term)
+        if !has_symbol(t) && !name.contains(t) && !description.contains(t) { return false }
+    }
+    true
+}
+
+/// Answers the connection too, which an install can go on using.
+priv fn query_aur(c: argghh.aur.Client, terms: Vec<str>, by: str) -> (argghh.net.Session, Result<Vec<argghh.aur.Pkg>, argghh.aur.Failed>) needs { argghh.net.C, argghh.net.Curl, std.sys.Fs, std.sys.Clock } {
+    if terms.len() == 0 { return (argghh.net.Session {}, .Ok([])) }
+    let session = c.connect()
+    let problem: argghh.aur.Failed = argghh.aur.Failed { reason: "" }
+    for term in terms {
+        match move (try c.search_over(mut session, term, by)) {
+            .Ok(found) => return (move session, .Ok(move found)),
+            .Err(e) => problem = argghh.aur.Failed { reason: e.reason.clone() },
+        }
+    }
+    (move session, if problem.reason == "" { .Ok([]) } else { .Err(move problem) })
+}
+
+/// Drops targets that name a repository the current mode leaves out.
+pub fn valid_targets(mut a: argghh.app.App, targets: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for t in targets {
+        let repo = argghh.dep.split_repo(t).0
+        if repo == "aur" && !a.cfg.mode.has_aur() {
+            let shown = a.out.cyan(t)
+            a.out.warn("$shown: can't use target with option --repo -- skipping")
+        } else if repo != "aur" && repo != "" && !a.cfg.mode.has_repo() {
+            let shown = a.out.cyan(t)
+            a.out.warn("$shown: can't use target with option --aur -- skipping")
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    kept
+}
+
+priv fn by_float(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn order(by: str, separate: bool, a: Hit, b: Hit) -> Ordering {
+    let first = match by {
+        "base" => a.base.cmp(b.base),
+        "modified" => a.modified.cmp(b.modified),
+        "name" => a.name.cmp(b.name),
+        "popularity" => by_float(a.popularity, b.popularity),
+        "submitted" => a.submitted.cmp(b.submitted),
+        "votes" => a.votes.cmp(b.votes),
+        _ => Ordering.Equal,
+    }
+    if first != .Equal {
+        if separate && a.source != b.source { return a.source.cmp(b.source) }
+        return first
+    }
+    let scored = by_float(a.score, b.score)
+    if scored != .Equal { return scored }
+    b.name.cmp(a.name)
+}
+
+/// Opens the repositories, searches them and the AUR at the same time, and ranks what they find.
+/// Also returns the connection to the AUR it used.
+pub fn run(mut a: argghh.app.App, targets: Vec<str>) -> (argghh.db.Repos, Vec<Hit>, argghh.net.Session) from {} needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } {
+    let terms = valid_targets(mut a, targets)
+    for t in terms {
+        if is_literal(t) { continue }
+        if argghh.pattern.compile(t) is .Some(p) { argghh.pattern.close(move p) } else { a.out.error("'$t' is not a valid pattern, so the repositories can't be searched for it") }
+    }
+    let search = std.text.lower(std.text.join(terms, " "))
+    let separate = a.cfg.on("separatesources")
+    let by = a.cfg.text("searchby")
+    let client = a.client()
+    let hits: Vec<Hit> = []
+    let from_aur: Result<Vec<argghh.aur.Pkg>, argghh.aur.Failed> = .Ok([])
+    let session = argghh.net.Session {}
+    let aur_terms: Vec<str> = if a.cfg.mode.has_aur() { terms.clone() } else { [] }
+    let r = scope {
+        let asked = fork { query_aur(client, aur_terms, by) }
+        let r = a.open_repos()
+        if a.cfg.mode.has_repo() { search_repos(r, terms, search, separate, mut hits) }
+        let (used, answer) = asked.join_ok()
+        session = move used
+        from_aur = move answer
+        r
+    }
+    match from_aur {
+        .Ok(found) => {
+            let narrow = by == "name" || by == "name-desc" || by == ""
+            let rank = argghh.score.ranker(search)
+            for pkg in found {
+                if narrow && !aur_matches(pkg, terms) { continue }
+                let score = rank.package(std.text.lower(pkg.name), std.text.lower(pkg.description), std.text.lower(std.text.join(pkg.provides, "\n")), .Some(pkg.votes), pkg.popularity)
+                hits.push(Hit {
+                    source: "aur",
+                    name: pkg.name.clone(),
+                    base: pkg.base.clone(),
+                    score: if separate { score + argghh.score.source_bonus(.None, 0, score) } else { score },
+                    votes: pkg.votes,
+                    popularity: pkg.popularity,
+                    submitted: pkg.first_submitted,
+                    modified: pkg.last_modified,
+                    origin: .Aur(pkg.clone()),
+                })
+            }
+        },
+        .Err(e) => {
+            a.out.error("Error during AUR search: ${e.reason}")
+            if hits.len() > 0 { a.out.warn("Showing repo packages only") }
+        },
+    }
+    let sort_by = a.cfg.text("sortby")
+    let bottom_up = a.cfg.on("bottomup")
+    hits.sort_by { x, y => if bottom_up { order(sort_by, separate, x, y) } else { order(sort_by, separate, y, x) } }
+    let kept = argghh.hooks.filter_search(mut a, r, move hits)
+    (move r, move kept, move session)
+}
+
+priv fn search_repos(r: argghh.db.Repos, terms: Vec<str>, search: str, separate: bool, mut hits: Vec<Hit>) needs { argghh.net.C } {
+    let rank = argghh.score.ranker(search)
+    for repo in 0..r.names.len() {
+        for at in search_repo(r, repo, terms) {
+            let p = argghh.db.Ref { repo, at }
+            let text = r.bytes(p, argghh.db.HAYSTACK)
+            let name = text.find_byte(0, text.len(), '\n')
+            if name >= text.len() { continue }
+            let description = text.find_byte(name + 1, text.len(), '\n')
+            let groups = r.bytes(p, argghh.db.GROUPS).len() + 1
+            // Only a damaged index has less in it than this.
+            if text.len() < groups || text.len() - groups <= description || description <= name { continue }
+            let provides = text.len() - groups
+            let score = rank.package(text[..name], text[name + 1..description], text[description + 1..provides], .None, 0.0)
+            hits.push(Hit {
+                source: r.names[repo].clone(),
+                name: r.text(p, argghh.db.NAME),
+                base: r.text(p, argghh.db.BASE),
+                score: if separate { score + argghh.score.source_bonus(.Some(repo), r.names.len(), score) } else { score },
+                votes: -1,
+                popularity: -1.0,
+                submitted: -1,
+                modified: -1,
+                origin: .Repo(p),
+            })
+        }
+    }
+}
+
+priv fn installed_note(o: argghh.term.Out, have: Option<str>, version: str) -> str {
+    match have {
+        .Some(v) => o.bold(o.green(if v == version { "(Installed)" } else { "(Installed: $v)" })),
+        .None => "",
+    }
+}
+
+pub fn render(a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, hit: Hit) -> str {
+    let o = a.out
+    let gap = if a.cfg.on("singlelineresults") { "\t" } else { "\n    " }
+    let shown = "${o.bold(o.hashed(hit.source))}/${o.bold(hit.name)}"
+    match hit.origin {
+        .Repo(p) => {
+            let version = r.text(p, argghh.db.VERSION)
+            let sizes = "${argghh.term.human(r.number(p, argghh.db.CSIZE))} ${argghh.term.human(r.number(p, argghh.db.ISIZE))}"
+            let line = "${o.package_link(hit.source, r.text(p, argghh.db.ARCH), hit.name, shown)} ${o.cyan(version)}${o.bold(" ($sizes) ")}"
+            let groups = r.list(p, argghh.db.GROUPS)
+            if groups.len() > 0 { line.push("[${std.text.join(groups, " ")}] ") }
+            "$line${installed_note(o, l.version(hit.name), version)}$gap${r.text(p, argghh.db.DESC)}"
+        },
+        .Aur(pkg) => {
+            let line = "${o.package_link("aur", "", pkg.name, shown)} ${o.cyan(pkg.version)}${o.bold(" (+${pkg.votes}")} ${o.bold("${std.text.fmt_f64_fixed_ties_even(pkg.popularity, 2)}) ")}"
+            let age = o.age(pkg.last_modified, a.now)
+            if age != "" { line.push("$age ") }
+            if pkg.maintainer == "" { line.push("${o.bold(o.red("(Orphaned)"))} ") }
+            if pkg.out_of_date != 0 { line.push("${o.bold(o.red("(Out-of-date: ${argghh.clock.day(pkg.out_of_date, a.zone)})"))} ") }
+            "$line${installed_note(o, l.version(pkg.name), pkg.version)}$gap${pkg.description}"
+        },
+    }
+}
+
+pub fn print(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, hits: Vec<Hit>, style: Style) needs { std.sys.Host } {
+    let custom = argghh.script.handles(mut a, "RenderAUR") || argghh.script.handles(mut a, "RenderSync")
+    for i in 0..hits.len() {
+        if style == .Names {
+            a.out.line(hits[i].name)
+            continue
+        }
+        if style == .Menu {
+            let n = if a.cfg.on("bottomup") { hits.len() - i } else { i + 1 }
+            let label = a.out.magenta("$n")
+            a.out.text("$label ")
+        }
+        let made: Option<str> = if custom { argghh.hooks.render(mut a, r, hits[i], l.version(hits[i].name) ?? "") } else { .None }
+        let line = made ?? render(a, r, l, hits[i])
+        a.out.line(line)
+    }
+}

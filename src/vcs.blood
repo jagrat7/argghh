@@ -1,0 +1,160 @@
+/// Remembers the last commit each `-git` package was built from, to notice new ones.
+namespace argghh.vcs
+
+pub struct Origin {
+    url: str
+    protocols: Vec<str>
+    branch: str
+    sha: str
+}
+
+pub struct Tracked {
+    name: str
+    origins: Vec<Origin>
+}
+
+pub struct Store {
+    path: str
+    packages: Vec<Tracked> = []
+}
+
+/// What was saved. A damaged file is put aside instead of stopping this and every later run.
+pub fn load(path: str) -> Store needs { std.sys.Fs, std.sys.Stdio } fails { argghh.app.Stop } {
+    if !(std.sys.Fs.exists(path) ?? false) { return Store { path: path.clone() } }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail argghh.app.stop("failed to open vcs file '$path'") }
+    parse(path, std.text.from_utf8_lossy(raw)) catch {
+        std.json.Bad { .. } => {
+            std.sys.Fs.rename(path, "$path.damaged") catch { std.sys.IoError { .. } => fail argghh.app.stop("failed to read vcs '$path'") }
+            std.sys.Stdio.eprintln(" -> $path was damaged and is now $path.damaged. Run 'argh -Y --gendb' to check -git packages for updates again.")
+            Store { path: path.clone() }
+        }
+    }
+}
+
+priv fn parse(path: str, text: str) -> Store fails { std.json.Bad } {
+    let store = Store { path: path.clone() }
+    let doc = std.json.Value.parse(text)?
+    let .Object { keys, values } = doc else { return store }
+    for i in 0..keys.len() {
+        let tracked = Tracked { name: keys.get(i).clone(), origins: [] }
+        if values.get(i) is .Object { keys: urls, values: details } {
+            for j in 0..urls.len() {
+                let d = details.get(j)
+                let protocols: Vec<str> = []
+                if d.get_view("protocols") is .Some(list) {
+                    for k in 0..list.len() { if list.at_view(k) is .Some(p) { protocols.push(p.as_str() ?? "") } }
+                }
+                let branch = if d.get_view("branch") is .Some(b) { b.as_str() ?? "" } else { "" }
+                let sha = if d.get_view("sha") is .Some(s) { s.as_str() ?? "" } else { "" }
+                tracked.origins.push(Origin { url: urls.get(j).clone(), protocols: move protocols, branch, sha })
+            }
+        }
+        store.packages.push(move tracked)
+    }
+    store
+}
+
+/// Changes the saved file in one step, starting from what is in it now: another argh may have saved since this one read it.
+priv fn Store.change(mut s: Store, gone: Vec<str>, new: Vec<Tracked>) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = s.path.clone()
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        s = load(path)?
+        s.packages.retain({ t => !gone.contains(t.name) })
+        for t in new { s.packages.push(t.clone()) }
+        s.save()
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not save $path"),
+        argghh.app.Stop { message, .. } => std.sys.Stdio.eprintln(message),
+    }
+}
+
+pub fn Store.save(s: Store) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = "{"
+    for i in 0..s.packages.len() {
+        out.push(if i == 0 { "\n" } else { ",\n" })
+        out.push("\t${std.json.encode(s.packages[i].name)}: {")
+        for j in 0..s.packages[i].origins.len() {
+            let o = s.packages[i].origins[j].clone()
+            out.push(if j == 0 { "\n" } else { ",\n" })
+            out.push("\t\t${std.json.encode(o.url)}: {\n\t\t\t\"protocols\": ${std.json.encode(o.protocols)},\n\t\t\t\"branch\": ${std.json.encode(o.branch)},\n\t\t\t\"sha\": ${std.json.encode(o.sha)}\n\t\t}")
+        }
+        out.push("\n\t}")
+    }
+    out.push("\n}\n")
+    std.sys.Fs.write_durable(s.path, out, .Ordered) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not save ${s.path}") }
+}
+
+/// The Git address, branch and protocol in a `source` entry, unless it is pinned or not Git.
+pub fn parse_source(source: str) -> Option<Origin> {
+    let parts = source.split("::")
+    let rest = parts[parts.len() - 1].clone()
+    let at = rest.find("://") catch { NotFound { .. } => return .None }
+    let schemes = rest[..at].clone().split("+")
+    if !schemes.contains("git") { return .None }
+    let address = rest[at + 3..].clone()
+    let branch = "HEAD"
+    let hash = address.find("#") catch { NotFound { .. } => address.len() }
+    if hash < address.len() {
+        let fragment = address[hash + 1..].clone()
+        if !fragment.starts_with("branch=") { return .None }
+        branch = fragment[7..].clone()
+        address = address[..hash].clone()
+    }
+    let url = address.split("?")[0].clone()
+    .Some(Origin { url, protocols: [schemes[schemes.len() - 1].clone()], branch: branch.split("?")[0].clone(), sha: "" })
+}
+
+/// The newest commit of an origin, or nothing when it can't be reached within 15 seconds.
+priv fn latest(a: argghh.app.App, o: Origin) -> Result<str, str> needs { std.sys.Process } {
+    if o.protocols.len() == 0 { return .Ok("") }
+    let argv: Vec<str> = ["timeout", "15"]
+    argv.append_move(a.git_argv("", ["ls-remote", "--", "${o.protocols[o.protocols.len() - 1]}://${o.url}", o.branch.clone()]))
+    let done = argghh.app.capture(argv, "")
+    if done.code != 0 { return .Err("devel check for package failed: '${o.url}' encountered an error: ${done.stderr.trim()}") }
+    .Ok(argghh.app.words(done.stdout.replace("\n", " ")).get_cloned(0) ?? "")
+}
+
+/// Which of `names` have a new commit. Every origin is asked at the same time.
+pub fn Store.outdated(s: Store, mut a: argghh.app.App, names: Vec<str>) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } {
+    let jobs: Vec<(str, Origin)> = []
+    for t in s.packages { if names.contains(t.name) { for o in t.origins { jobs.push((t.name.clone(), o.clone())) } } }
+    let view = a.clone()
+    let answers = std.tasks.par_map(jobs, { j => latest(view, j.1) })
+    let out: Vec<str> = []
+    for i in 0..jobs.len() {
+        match answers[i] {
+            .Ok(sha) => if sha != "" && sha != jobs[i].1.sha && !out.contains(jobs[i].0) { out.push(jobs[i].0.clone()) },
+            .Err(problem) => a.out.warn(problem),
+        }
+    }
+    out
+}
+
+pub fn Store.forget(mut s: Store, names: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.packages.any({ t => names.contains(t.name) }) { s.change(names, []) }
+}
+
+/// Drops packages that are no longer installed.
+pub fn Store.keep_only(mut s: Store, names: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let gone: Vec<str> = []
+    for t in s.packages { if !names.contains(t.name) { gone.push(t.name.clone()) } }
+    s.forget(gone)
+}
+
+/// Records the current commit of every Git source of a package.
+pub fn Store.update(mut s: Store, mut a: argghh.app.App, name: str, sources: Vec<argghh.srcinfo.Item>) needs { std.sys.Host, std.tasks.Tasks } {
+    let origins: Vec<Origin> = []
+    for x in sources { if parse_source(x.value) is .Some(o) { origins.push(o.clone()) } }
+    if origins.len() == 0 { return }
+    let view = a.clone()
+    let answers = std.tasks.par_map(origins, { o => latest(view, o) })
+    let found: Vec<Origin> = []
+    for i in 0..origins.len() {
+        match answers[i] {
+            .Ok(sha) => if sha != "" { found.push(Origin { sha: sha.clone(), ..origins[i].clone() }) },
+            .Err(problem) => a.out.warn(problem),
+        }
+    }
+    if found.len() == 0 { return }
+    s.change([name.clone()], [Tracked { name: name.clone(), origins: move found }])
+}

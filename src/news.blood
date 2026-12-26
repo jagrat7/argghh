@@ -1,0 +1,114 @@
+/// `-Pw`: Arch Linux news.
+namespace argghh.news
+
+priv fn between(text: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let open = "<$tag>"
+    let start = text.find_from(open, from) catch { NotFound { .. } => return .None }
+    let end = text.find_from("</$tag>", start) catch { NotFound { .. } => return .None }
+    .Some((text[start + open.len()..end].clone(), end))
+}
+
+/// Decodes the character references used in the feed. Unknown ones stay as they are.
+priv fn unescape(text: str) -> str {
+    let named: [(str, str); 14] = [
+        ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}"), ("rsquo", "\u{2019}"), ("lsquo", "\u{2018}"),
+        ("ldquo", "\u{201c}"), ("rdquo", "\u{201d}"), ("ndash", "\u{2013}"), ("mdash", "\u{2014}"), ("hellip", "\u{2026}"),
+        ("rarr", "\u{2192}"), ("amp", "&"),
+    ]
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let mark = text.find_from("&", at) catch { NotFound { .. } => text.len() }
+        out.push(text[at..mark])
+        if mark == text.len() { break }
+        let end = text.find_from(";", mark) catch { NotFound { .. } => text.len() }
+        if end == text.len() || end - mark > 10 {
+            out.push("&")
+            at = mark + 1
+            continue
+        }
+        let name = text[mark + 1..end].clone()
+        let decoded = "&$name;"
+        for n in named { if n.0 == name { decoded = n.1.clone() } }
+        if name.starts_with("#") {
+            let code: Option<u64> = if name.starts_with("#x") { try std.num.parse_u64_radix(name[2..].clone(), 16) } else { try std.num.parse_u64(name[1..].clone()) }
+            if code is .Some(c) { if c < 0x110000 && (c < 0xd800 || c > 0xdfff) { decoded = std.text.from_scalar(c.to_u32()) } }
+        }
+        out.push(decoded)
+        at = end + 1
+    }
+    out
+}
+
+/// Plain text from the HTML in the feed. Code is shown in cyan where there is color.
+priv fn plain(html: str, color: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let open = html.find_from("<", at) catch { NotFound { .. } => html.len() }
+        out.push(unescape(html[at..open].clone()))
+        if open == html.len() { break }
+        let close = html.find_from(">", open) catch { NotFound { .. } => break }
+        match html[open + 1..close].clone() {
+            "code" => if color { out.push("\u{1b}[36m") },
+            "/code" => if color { out.push("\u{1b}[0m") },
+            "/p" => out.push("\n"),
+            _ => {},
+        }
+        at = close + 1
+    }
+    if color { out.push("\u{1b}[0m") }
+    out
+}
+
+/// Seconds since 1970 for a date such as `Sat, 21 Jun 2025 18:09:08 +0000`.
+priv fn parse_date(text: str) -> Option<i64> {
+    let f = argghh.app.words(text.replace(":", " "))
+    if f.len() != 8 { return .None }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let month: Option<u64> = try months.find(f[2])
+    let day: Option<i64> = try std.num.parse_i64(f[1])
+    let year: Option<i64> = try std.num.parse_i64(f[3])
+    let hour: Option<i64> = try std.num.parse_i64(f[4])
+    let minute: Option<i64> = try std.num.parse_i64(f[5])
+    let second: Option<i64> = try std.num.parse_i64(f[6])
+    let zone: Option<i64> = try std.num.parse_i64(f[7].replace("+", ""))
+    for n in [day?, hour?, minute?, second?] { if n < 0 || n > 60 { return .None } }
+    if year? < 1 || year? > 9999 || zone? < -9999 || zone? > 9999 { return .None }
+    let days = argghh.clock.days_from(year?, month?.to_i64() / 3 + 1, day?)
+    let offset = zone? / 100 * 3600 + zone? % 100 * 60
+    .Some(days * 86_400 + hour? * 3600 + minute? * 60 + second? - offset)
+}
+
+pub fn run(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let reply = argghh.net.fetch_all([argghh.net.Request { url: "https://archlinux.org/feeds/news" }], argghh.aur.AGENT, a.client().proxy)
+    if argghh.net.failed(reply[0]) { fail argghh.app.stop(reply[0].problem()) }
+    let feed = std.text.from_utf8_lossy(reply[0].body)
+    let cutoff: i64 = 0
+    if !a.args.twice("w news") {
+        let r = a.open_repos()
+        defer argghh.db.close(move r)
+        for repo in 0..r.names.len() {
+            for at in 0..r.size(repo) {
+                cutoff = std.num.max(cutoff, r.number(argghh.db.Ref { repo, at }, argghh.db.BUILDDATE).to_i64())
+            }
+        }
+    }
+    let items: Vec<str> = []
+    let at: u64 = 0
+    while between(feed, "item", at) is .Some(found) {
+        let when = parse_date((between(found.0, "pubDate", 0) ?? ("", 0)).0)
+        at = found.1
+        if when is .Some(w) && w < cutoff { continue }
+        let day = match when {
+            .Some(w) => argghh.clock.day(w, a.zone),
+            .None => "",
+        }
+        let title = unescape((between(found.0, "title", 0) ?? ("", 0)).0)
+        let text = "${a.out.bold(a.out.magenta(day))} ${a.out.bold(title.trim())}"
+        if !a.args.has("q quiet") { text.push("\n${plain(unescape((between(found.0, "description", 0) ?? ("", 0)).0), a.out.color).trim()}") }
+        items.push(move text)
+    }
+    if a.cfg.on("bottomup") { items.reverse() }
+    for text in items { a.out.line(text) }
+}

@@ -1,0 +1,130 @@
+namespace argghh.srcinfo
+
+/// One `key = value` line. `arch` is empty when it applies to every architecture.
+pub struct Item {
+    key: str
+    arch: str
+    value: str
+}
+
+pub struct Package {
+    name: str
+    items: Vec<Item> = []
+}
+
+pub struct Srcinfo {
+    base: str = ""
+    items: Vec<Item> = []
+    packages: Vec<Package> = []
+}
+
+const BY_ARCH: str = " source noextract md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums cksums depends makedepends checkdepends optdepends provides conflicts replaces "
+
+priv fn item(key: str, value: str) -> Item {
+    let at = key.find("_") catch { NotFound { .. } => return Item { key: key.clone(), arch: "", value: value.clone() } }
+    let head = key[..at].clone()
+    if !BY_ARCH.contains(" $head ") { return Item { key: key.clone(), arch: "", value: value.clone() } }
+    Item { key: head, arch: key[at + 1..].clone(), value: value.clone() }
+}
+
+pub fn parse(text: str) -> Srcinfo fails { argghh.app.Stop } {
+    let s = Srcinfo {}
+    for raw in text.lines() {
+        let line = argghh.term.visible(raw.trim())
+        if line == "" || line.starts_with("#") { continue }
+        let at = line.find("=") catch { NotFound { .. } => fail argghh.app.stop("line has no '=': $line") }
+        let key = line[..at].clone().trim().clone()
+        let value = line[at + 1..].clone().trim().clone()
+        if key == "pkgbase" {
+            if s.base != "" { fail argghh.app.stop("pkgbase declared more than once") }
+            s.base = value.clone()
+        } else if s.base == "" {
+            fail argghh.app.stop("$key comes before pkgbase")
+        } else if key == "pkgname" {
+            s.packages.push(Package { name: value.clone() })
+        } else if s.packages.len() > 0 {
+            let last = s.packages.len() - 1
+            s.packages[last].items.push(item(key, value))
+        } else {
+            s.items.push(item(key, value))
+        }
+    }
+    if s.base == "" { fail argghh.app.stop("no pkgbase") }
+    if s.packages.len() == 0 { fail argghh.app.stop("no pkgname") }
+    if !argghh.dep.is_safe_name(s.base) { fail argghh.app.stop("invalid pkgbase: ${std.json.encode(s.base)}") }
+    for p in s.packages { if !argghh.dep.is_safe_name(p.name) { fail argghh.app.stop("invalid pkgname: ${std.json.encode(p.name)}") } }
+    if s.first("pkgver") == "" { fail argghh.app.stop("no pkgver") }
+    s
+}
+
+pub fn read(dir: str) -> Srcinfo needs { std.sys.Fs } fails { argghh.app.Stop } {
+    let path = std.path.join(dir, ".SRCINFO")
+    let text = std.sys.Fs.read_text(path) catch { _ => fail argghh.app.stop("$path could not be read") }
+    parse(text)?
+}
+
+priv fn pick(items: Vec<Item>, key: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in items { if i.key == key { out.push(i.clone()) } }
+    out
+}
+
+pub fn Srcinfo.list(s: Srcinfo, key: str) -> Vec<Item> { pick(s.items, key) }
+
+pub fn Package.list(p: Package, key: str) -> Vec<Item> { pick(p.items, key) }
+
+pub fn Srcinfo.first(s: Srcinfo, key: str) -> str {
+    for i in s.items { if i.key == key { return i.value.clone() } }
+    ""
+}
+
+pub fn Srcinfo.version(s: Srcinfo) -> str {
+    let plain = "${s.first("pkgver")}-${s.first("pkgrel")}"
+    let epoch = s.first("epoch")
+    if epoch == "" || epoch == "0" { plain } else { "$epoch:$plain" }
+}
+
+priv fn for_arches(items: Vec<Item>, arches: Vec<str>, mut out: Vec<str>) {
+    for i in items { if i.arch == "" || i.arch == "any" || arches.contains(i.arch) { out.push(i.value.clone()) } }
+}
+
+priv fn both(s: Srcinfo, p: Package, key: str, arches: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for_arches(p.list(key), arches, mut out)
+    for_arches(s.list(key), arches, mut out)
+    out
+}
+
+/// What a package says for itself, or what the base says when it is silent.
+priv fn own_or_base(s: Srcinfo, p: Package, key: str) -> Vec<str> {
+    let own = p.list(key)
+    [i.value.clone() for i in if own.len() > 0 { own } else { s.list(key) }]
+}
+
+/// Every package of this build, described the way the AUR describes its own.
+pub fn Srcinfo.as_packages(s: Srcinfo, arches: Vec<str>) -> Vec<argghh.aur.Pkg> {
+    let out: Vec<argghh.aur.Pkg> = []
+    for p in s.packages {
+        let make: Vec<str> = []
+        for_arches(s.list("makedepends"), arches, mut make)
+        let checks: Vec<str> = []
+        for_arches(s.list("checkdepends"), arches, mut checks)
+        out.push(argghh.aur.Pkg {
+            name: p.name.clone(),
+            base: s.base.clone(),
+            version: s.version(),
+            description: own_or_base(s, p, "pkgdesc").get_cloned(0) ?? "",
+            url: own_or_base(s, p, "url").get_cloned(0) ?? "",
+            depends: both(s, p, "depends", arches),
+            make_depends: move make,
+            check_depends: move checks,
+            conflicts: both(s, p, "conflicts", arches),
+            provides: both(s, p, "provides", arches),
+            replaces: both(s, p, "replaces", arches),
+            opt_depends: both(s, p, "optdepends", arches),
+            groups: own_or_base(s, p, "groups"),
+            license: own_or_base(s, p, "license"),
+        })
+    }
+    out
+}

@@ -1,0 +1,36 @@
+/// Regular expressions for searches, read by the C library as pacman's are, so that they mean the same.
+namespace argghh.pattern
+
+/// `regex_t`, 64 bytes.
+const WORDS: u64 = 8
+/// libalpm's flags: `REG_EXTENDED | REG_ICASE | REG_NEWLINE | REG_NOSUB`.
+const LIKE_PACMAN: i32 = 15
+/// Takes the text's length from the span, as it doesn't end with a zero.
+const REG_STARTEND: i32 = 4
+/// Parts of a locale: which letters there are, and what lies between two of them, as in `[a-z]`.
+const LC_CTYPE: i32 = 0
+const LC_COLLATE: i32 = 3
+
+pub linear struct Pattern { priv compiled: Vec<u64> }
+
+/// None when it isn't a regular expression.
+pub fn compile(text: str) -> Option<Pattern> needs { argghh.net.C } {
+    for part in [LC_CTYPE, LC_COLLATE] { let _ = argghh.net.C.setlocale(part, c"") }
+    let compiled = Vec.filled<u64>(WORDS, 0)
+    let failed = true
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(text)) is .Ok(given) { failed = argghh.net.C.regcomp(mut compiled, given, LIKE_PACMAN) != 0 }
+    }
+    if failed { return .None }
+    .Some(Pattern { compiled: move compiled })
+}
+
+pub fn Pattern.matches(p: Pattern, line: [u8]) -> bool needs { argghh.net.C } requires line.len() > 0 {
+    let span: [i32; 2] = [0, line.len().to_i32()]
+    argghh.net.C.regexec(p.compiled, line, 0, mut span, REG_STARTEND) == 0
+}
+
+pub fn close(move p: Pattern) needs { argghh.net.C } {
+    let Pattern { compiled } = move p
+    argghh.net.C.regfree(mut compiled)
+}

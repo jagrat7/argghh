@@ -1,0 +1,190 @@
+/// The clean, diff and edit menus shown before building.
+namespace argghh.menu
+
+/// A package base and the folder it is built in. `is_own` marks folders the user keeps, which argh never resets.
+/// `is_new` marks folders that were cloned in this run.
+pub struct Build {
+    base: str
+    dir: str
+    is_own: bool = false
+    from_repo: bool = false
+    is_new: bool = false
+    /// The files as they were when the user was asked about them.
+    pin: Option<argghh.pins.Pin> = .None
+}
+
+const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const SEEN: str = "AUR_SEEN"
+
+priv fn abort() -> argghh.app.Stop { argghh.app.stop("aborting due to user") }
+
+priv fn choose(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>, question: str, preset: str) -> Vec<Build> needs { std.sys.Host } fails { argghh.app.Stop } {
+    for i in 0..builds.len() {
+        let b = builds[i].clone()
+        let o = a.out
+        let line = "${o.magenta(argghh.term.pad_left("${builds.len() - i}", 3))} ${argghh.term.pad_right(o.bold(b.base), 40)}"
+        if foreign.contains(b.base) { line.push(o.bold(o.green(" (Installed)"))) }
+        if std.sys.Fs.exists(b.dir) ?? false { line.push(o.bold(o.green(" (Build Files Exist)"))) }
+        a.out.line(line)
+    }
+    a.out.info(question)
+    let none = a.out.cyan("[N]one")
+    a.out.info("$none [A]ll [Ab]ort [I]nstalled [No]tInstalled or (1 2 3, 1-3, ^4)")
+    let c = argghh.ranges.parse(a.out.ask(preset, a.cfg.noconfirm))
+    if c.says("abort") || c.says("ab") { fail abort() }
+    let picked: Vec<Build> = []
+    if c.says("n") || c.says("none") { return picked }
+    for i in 0..builds.len() {
+        let n = builds.len() - i
+        let base = builds[i].base.clone()
+        let installed = foreign.contains(base)
+        let wanted = if !c.is_positive() {
+            !c.excludes(n) && !c.not_words.contains(base)
+        } else {
+            c.says("a") || c.says("all") || (installed && (c.says("i") || c.says("installed")))
+                || (!installed && (c.says("no") || c.says("notinstalled")))
+                || c.includes(n)
+                || c.says(base)
+        }
+        if wanted { picked.push(builds[i].clone()) }
+    }
+    picked
+}
+
+pub fn clean(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+    let any = false
+    for b in builds { if std.sys.Fs.exists(b.dir) ?? false { any = true } }
+    if !any { return }
+    let picked = choose(mut a, builds, foreign, "Packages to cleanBuild?", a.cfg.text("answerclean"))?
+    for i in 0..picked.len() {
+        let dir = picked[i].dir.clone()
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let shown = a.out.cyan(dir)
+        a.out.operation("Deleting (${i + 1}/${picked.len()}): $shown")
+        for line in ["reset --hard origin/HEAD", "clean -fdx"] {
+            let argv = a.git_argv(dir, argghh.app.words(line))
+            if a.show(argv, "") != 0 { fail argghh.app.stop("Unable to clean: $dir") }
+        }
+    }
+}
+
+priv fn last_seen(a: argghh.app.App, dir: str) -> str needs { std.sys.Process } {
+    let seen = a.git(dir, ["rev-parse", "--quiet", "--verify", SEEN])
+    if seen.code == 0 { seen.stdout.trim().clone() } else { EMPTY_TREE }
+}
+
+pub fn page(mut a: argghh.app.App, text: str) needs { std.sys.Host } {
+    if !std.sys.Stdio.is_tty(1) {
+        a.out.text(text)
+        return
+    }
+    let pager = a.cfg.text("pager")
+    if pager == "" { pager = std.sys.Env.var("PAGER") ?? "" }
+    if pager == "" { pager = if std.sys.which("less", .BinaryOnly).is_some() { "less" } else { "cat" } }
+    if pager.trim() == "less" { pager = "less -R" }
+    if (std.sys.Env.var("LESS") ?? "") == "" { pager = "LESS=SRXF $pager" }
+    let path = std.path.join(a.cache, "diff-${std.sys.Process.pid()}.txt")
+    std.sys.Fs.write_atomic(path, text) catch {
+        std.sys.IoError { .. } => {
+            a.out.text(text)
+            return
+        }
+    }
+    let _ = a.show(a.as_user(["sh", "-c", "$pager < \"$$1\"", "sh", path.clone()], ""), "")
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} }
+}
+
+/// The install scripts and the PKGBUILD, as far as Git doesn't know them and so says nothing. An install script runs as root.
+priv fn unknown_to_git(a: argghh.app.App, b: Build) -> str needs { std.sys.Process, std.sys.Fs } {
+    let out = ""
+    for name in a.git(b.dir, ["ls-files", "-z", "--others", "--", ":(glob)*.install", "PKGBUILD"]).stdout.split("\u{0}") {
+        if name != "" { out.push("${b.base}/$name, which isn't in Git:\n${std.sys.Fs.read_text(std.path.join(b.dir, name)) catch { _ => "(it can't be read)" }}\n") }
+    }
+    out
+}
+
+/// How the build files on disk differ from what was last approved: whether they are new, and the diff.
+pub fn changes(a: argghh.app.App, b: Build) -> (bool, str) needs { std.sys.Process, std.sys.Fs } fails { argghh.app.Stop } {
+    let from = last_seen(a, b.dir)
+    let shown = a.git(b.dir, [
+        "--no-pager", "diff", "--color=never", from.clone(), "--src-prefix", "${b.base}/", "--dst-prefix", "${b.base}/", "--", ".",
+        ":(exclude).SRCINFO",
+    ])
+    if shown.code != 0 { fail argghh.app.stop(shown.stderr.trim()) }
+    let text = shown.stdout.clone()
+    text.push(unknown_to_git(a, b))
+    (from == EMPTY_TREE, a.out.painted(argghh.term.visible(text)))
+}
+
+/// All build files of a package from the user's own repositories, install scripts and patches included.
+pub fn whole(a: argghh.app.App, b: Build) -> str needs { std.sys.Host } fails { argghh.app.Stop } {
+    let tracked = a.git(b.dir, ["--no-pager", "diff", "--color=never", "--relative", EMPTY_TREE, "--", ".", ":(exclude).SRCINFO"])
+    if tracked.code == 0 && tracked.stdout.contains("PKGBUILD") { return a.out.painted(argghh.term.visible("${tracked.stdout}\n${unknown_to_git(a, b)}")) }
+    let out = ""
+    for e in std.sys.Fs.list(b.dir) catch { std.sys.IoError { .. } => fail argghh.app.stop("${b.dir} could not be read") } {
+        if e.name != "PKGBUILD" && !e.name.ends_with(".install") { continue }
+        let path = std.path.join(b.dir, e.name)
+        let text = std.sys.Fs.read_text(path) catch { _ => fail argghh.app.stop("$path could not be read") }
+        out.push("${a.out.bold(argghh.term.visible(e.name))}\n${argghh.term.visible(text)}\n")
+    }
+    out
+}
+
+/// Remembers that the user approved the build files they were shown.
+pub fn mark_seen(a: argghh.app.App, b: Build) needs { std.sys.Host } fails { argghh.app.Stop } {
+    let commit = if b.pin is .Some(p) { p.commit.clone() } else { "HEAD" }
+    let marked = a.git(b.dir, ["update-ref", SEEN, commit])
+    if marked.code != 0 { fail argghh.app.stop(marked.stderr.trim()) }
+}
+
+pub fn diff(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+    if builds.len() == 0 { return }
+    let picked = choose(mut a, builds, foreign, "Diffs to show?", a.cfg.text("answerdiff"))?
+    if picked.len() == 0 { return }
+    let all = ""
+    for b in picked {
+        let found = changes(a, b)?
+        if found.1 == "" {
+            let shown = a.out.cyan(b.base)
+            a.out.warn("$shown: No changes -- skipping")
+            continue
+        }
+        all.push("${a.out.operation_text("Showing diff for ${a.out.bold(b.base)}")}\n${found.1}\n\n")
+    }
+    if all != "" { page(mut a, all) }
+    a.out.line("")
+    if !a.out.confirm("Proceed with install?", true, false) { fail abort() }
+    for b in picked { mark_seen(a, b)? }
+}
+
+priv fn editor(mut a: argghh.app.App) -> Vec<str> needs { std.sys.Host } fails { argghh.app.Stop } {
+    let configured = argghh.app.words("${a.cfg.text("editor")} ${a.cfg.text("editorflags")}")
+    let options: Vec<Vec<str>> = [
+        if a.cfg.text("editor") == "" { [] } else { configured }, argghh.app.words(std.sys.Env.var("VISUAL") ?? ""),
+        argghh.app.words(std.sys.Env.var("EDITOR") ?? ""),
+    ]
+    for argv in options {
+        if argv.len() == 0 { continue }
+        if std.sys.which(argv[0], .BinaryOnly).is_some() { return argv.clone() }
+        a.out.error("${argv[0]}: executable file not found")
+    }
+    a.out.error("$$EDITOR is not set")
+    a.out.warn("Add $$EDITOR or $$VISUAL to your environment variables")
+    for _attempt in 0..3 {
+        a.out.info("Edit PKGBUILD with?")
+        let argv = argghh.app.words(a.out.ask("", a.cfg.noconfirm))
+        if argv.len() > 0 && std.sys.which(argv[0], .BinaryOnly).is_some() { return argv }
+    }
+    fail argghh.app.stop("no editor to use")
+}
+
+pub fn edit(mut a: argghh.app.App, builds: Vec<Build>, foreign: Vec<str>) needs { std.sys.Host } fails { argghh.app.Stop } {
+    if builds.len() == 0 { return }
+    let picked = choose(mut a, builds, foreign, "PKGBUILDs to edit?", a.cfg.text("answeredit"))?
+    if picked.len() == 0 { return }
+    let argv = editor(mut a)?
+    for b in picked { argv.push(std.path.join(b.dir, "PKGBUILD")) }
+    if a.show(a.as_user(argv, ""), "") != 0 { fail argghh.app.stop("editor did not exit successfully, aborting") }
+    a.out.line("")
+    if !a.asks_once() && !a.out.confirm("Proceed with install?", true, false) { fail abort() }
+}

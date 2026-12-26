@@ -1,0 +1,219 @@
+/// Runs `init.lua`: settings first, then the hooks it registered.
+namespace argghh.script
+
+pub struct Engine { vm: lua.Vm }
+
+pub struct Loaded {
+    engine: Option<Engine> = .None
+    sources: Vec<argghh.pkgrepo.Source> = []
+}
+
+priv fn text_of(v: lua.Value) -> str { v.to_str() ?? "" }
+
+/// What Lua code may reach outside its sandbox: files, the environment, the shell and the log.
+priv layer Host.Live(color: bool, debug: bool, now: i64, move zone: time.TimeZone): lua.Host needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        let first = if args.len() > 0 { text_of(args[0]) } else { "" }
+        let second = if args.len() > 1 { text_of(args[1]) } else { "" }
+        match name {
+            "__log" => {
+                let o = argghh.term.Out { color }
+                match first {
+                    "info" => o.info(second),
+                    "warn" => o.warn(second),
+                    "error" => o.error(second),
+                    "debug" => if debug { o.line("[DEBUG:lua] $second") },
+                    _ => {},
+                }
+                o.flush()
+                []
+            },
+            "__print" => {
+                std.sys.Stdio.write_out(first) catch { std.sys.IoError { .. } => {} }
+                []
+            },
+            "__env" => match std.sys.Env.var(first) {
+                .Some(v) => [lua.Value.from_str(v)],
+                .None => [lua.Value.Nil],
+            },
+            "__time" => [lua.Value.from_i64(now)],
+            "__date" => [lua.Value.from_str(argghh.clock.format(first, if args.len() > 1 { args[1].as_i64() ?? now } else { now }, zone))],
+            "__read" => {
+                let bytes: Option<Vec<u8>> = try std.sys.Fs.read(first)
+                match bytes {
+                    .Some(b) => [lua.Value.Str(b.clone())],
+                    .None => [lua.Value.Nil],
+                }
+            },
+            "__write" => {
+                let append = args.len() > 2 && args[2].as_bool() == .Some(true)
+                let how: std.sys.OpenHow = if append { .Append } else { .Truncate }
+                let fd = std.sys.Fs.open(first, how) catch { std.sys.IoError { .. } => return [lua.Value.Bool(false)] }
+                let done = try std.sys.Fs.write_all(fd, second)
+                std.sys.Fs.close_quiet(move fd)
+                [lua.Value.Bool(done.is_ok())]
+            },
+            "__remove" => [lua.Value.Bool((try std.sys.Fs.remove(first)).is_ok())],
+            "__rename" => [lua.Value.Bool((try std.sys.Fs.rename(first, second)).is_ok())],
+            "__shell" => {
+                let done = argghh.app.capture(["sh", "-c", first], "")
+                if args.len() > 1 && args[1].as_bool() == .Some(true) {
+                    std.sys.Stdio.write_out(done.stdout) catch { std.sys.IoError { .. } => {} }
+                }
+                [lua.Value.from_str(done.stdout), lua.Value.from_i64(done.code.to_i64())]
+            },
+            _ => fail lua.Error.host("unknown function '$name'"),
+        }
+    }
+    fn print(line: str) { std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => {} } }
+}
+
+const HOST_FUNCTIONS: [str; 10] = [
+    "__log", "__print", "__env", "__time", "__date", "__read", "__write", "__remove", "__rename", "__shell",
+]
+
+/// The module names a script asks `require` for.
+priv fn required(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let start = source.find_from("require", at) catch { NotFound { .. } => return out }
+        let open = start + 7
+        while open < source.len() && (source.byte(open) == ' ' || source.byte(open) == '(') { open += 1 }
+        at = std.num.max(open, start + 7)
+        if open >= source.len() || (source.byte(open) != '"' && source.byte(open) != '\'') { continue }
+        let quote = source[open..open + 1].clone()
+        let end = source.find_from(quote, open + 1) catch { NotFound { .. } => return out }
+        out.push(source[open + 1..end].clone())
+        at = end
+    }
+}
+
+/// Loads every module that `source` needs, each wrapped as a function that `require` calls once.
+priv fn modules(source: str, dir: str, mut seen: Vec<str>) -> str needs { std.sys.Fs } {
+    let out = ""
+    for name in required(source) {
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        let base = std.path.join(dir, name.replace(".", "/"))
+        for path in ["$base.lua", std.path.join(base, "init.lua")] {
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            out.push(modules(text, dir, mut seen))
+            out.push("__modules[${std.json.encode(name)}] = function(...)\n$text\nend\n")
+            break
+        }
+    }
+    out
+}
+
+priv fn located(config_path: str) -> str needs { std.sys.Fs } {
+    let options: Vec<str> = []
+    if config_path != "" { options.push(std.path.join(std.path.parent(config_path) ?? "", "init.lua")) }
+    for path in options { if std.sys.Fs.exists(path) ?? false { return path.clone() } }
+    ""
+}
+
+priv fn assign(mut cfg: argghh.config.Config, mut sources: Vec<argghh.pkgrepo.Source>, key: str, value: lua.Value) fails { argghh.app.Stop } {
+    if key == "pkgbuild_repos" {
+        let .Table(entries) = value else { fail argghh.app.stop("init.lua: yay.opt.pkgbuild_repos: expected table, got ${value.type_name()}") }
+        for e in entries {
+            let name = text_of(e.key)
+            let .Table(fields) = e.value else { fail argghh.app.stop("init.lua: yay.opt.pkgbuild_repos: entry \"$name\" must be a table") }
+            let source = argghh.pkgrepo.Source { name: name.clone(), url: "" }
+            for f in fields {
+                match text_of(f.key) {
+                    "url" => source.url = text_of(f.value),
+                    "depth" => source.depth = std.num.max(1, f.value.as_i64() ?? 3).to_u64(),
+                    other => fail argghh.app.stop("init.lua: yay.opt.pkgbuild_repos: entry \"$name\": unknown key: $other"),
+                }
+            }
+            sources.push(move source)
+        }
+        sources.sort_by { x, y => x.name.cmp(y.name) }
+        return
+    }
+    for s in argghh.config.SETTINGS {
+        if s.lua != key || key == "" { continue }
+        let (wanted, text) = match s.kind {
+            .Flag => ("boolean", match value { .Bool(b) => Option.Some(if b { "true" } else { "false" }), _ => Option<str>.None }),
+            .Number => ("number", match value.as_i64() { .Some(n) => Option.Some("$n"), .None => Option<str>.None }),
+            _ => ("string", if value is .Str(_) { value.to_str() } else { Option<str>.None }),
+        }
+        let .Some(t) = text else { fail argghh.app.stop("init.lua: yay.opt.$key: expected $wanted, got ${value.type_name()}") }
+        cfg.set(s.key, t)
+        return
+    }
+    fail argghh.app.stop("init.lua: unknown yay.opt key: $key")
+}
+
+/// Runs `init.lua` when there is one, and applies the settings in `yay.opt`.
+pub fn load(mut cfg: argghh.config.Config, config_path: str, color: bool, now: i64, zone: time.TimeZone) -> Loaded needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    let loaded = Loaded {}
+    let path = located(config_path)
+    if path == "" { return loaded }
+    let source = std.sys.Fs.read_text(path) catch { _ => fail argghh.app.stop("$path could not be read") }
+    let seen: Vec<str> = []
+    let needed = modules(source, std.path.parent(path) ?? ".", mut seen)
+    provide { Host.Live(color, cfg.on("debug"), now, zone.clone()) } {
+        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 1_000_000_000, max_mem_bytes: 536_870_912 }) catch {
+            lua.Error { message, .. } => fail argghh.app.stop(message)
+        }
+        let started: Result<lua.Value, lua.Error> = try start(mut vm, needed, source)
+        match started {
+            .Ok(options) => if options is .Table(entries) { for e in entries { assign(mut cfg, mut loaded.sources, text_of(e.key), e.value)? } },
+            .Err(e) => fail argghh.app.stop("$path: ${e.message}"),
+        }
+        loaded.engine = .Some(Engine { vm: move vm })
+    }
+    argghh.pkgrepo.check(loaded.sources)?
+    loaded
+}
+
+priv fn start(mut vm: lua.Vm, needed: str, source: str) -> lua.Value needs { lua.Host } fails { lua.Error } {
+    for name in HOST_FUNCTIONS { vm.register_fn(name)? }
+    let _ = vm.eval_with_host(argghh.prelude.SOURCE)?
+    if needed != "" { let _ = vm.eval_with_host(needed)? }
+    let _ = vm.eval_with_host(source)?
+    vm.call_with_host("__options", [])?
+}
+
+/// Whether `init.lua` registered anything for `event`.
+pub fn handles(mut a: argghh.app.App, event: str) -> bool {
+    let .Some(engine) = a.script.clone() else { return false }
+    let answer = engine.vm.call("__registered", [lua.Value.from_str(event)]) catch { _ => return false }
+    answer.as_bool() == .Some(true)
+}
+
+/// Calls every callback for `event` with `data`, and answers what they returned.
+pub fn run(mut a: argghh.app.App, event: str, tag: str, data: Vec<(str, lua.Value)>) -> Vec<lua.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { argghh.app.Stop } {
+    a.out.flush()
+    let .Some(engine) = std.mem.take(mut a.script) else { return [] }
+    let payload = [("event", lua.Value.from_str(event)), ("data", table(data))]
+    let whole: Vec<(str, lua.Value)> = [(p.0.clone(), p.1.clone()) for p in payload]
+    if tag != "" { whole.push(("match", lua.Value.from_str(tag))) }
+    let label = if tag == "" { event.clone() } else { "$event $tag" }
+    let answer: Result<lua.Value, lua.Error> = provide { Host.Live(a.out.color, a.out.debug, a.now, a.zone.clone()) } {
+        try engine.vm.call_with_host("__run", [lua.Value.from_str(event), table(whole)])
+    }
+    a.script = .Some(move engine)
+    let result = match answer {
+        .Ok(v) => v.clone(),
+        .Err(e) => fail argghh.app.stop("$label: ${e.message}"),
+    }
+    if result.get_view("problem") is .Some(p) { fail argghh.app.stop("$label: ${text_of(p)}") }
+    let out: Vec<lua.Value> = []
+    if result.get_view("results") is .Some(list) {
+        if list is .Table(entries) { for e in entries { if e.value.get_view("value") is .Some(v) { out.push(v.to_owned()) } } }
+    }
+    out
+}
+
+pub fn table(fields: Vec<(str, lua.Value)>) -> lua.Value {
+    .Table([lua.Entry { key: lua.Value.from_str(f.0), value: f.1.clone() } for f in fields])
+}
+
+pub fn list(items: Vec<lua.Value>) -> lua.Value {
+    .Table([lua.Entry { key: lua.Value.from_i64(i.to_i64() + 1), value: items[i].clone() } for i in 0..items.len()])
+}
+
+pub fn texts(items: Vec<str>) -> lua.Value { list([lua.Value.from_str(t) for t in items]) }

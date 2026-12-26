@@ -39,6 +39,14 @@ test "damaged AUR replies" (seed: u64, mut random: std.Tape) {
     for p in found { assert argghh.dep.is_safe_name(p.name) && argghh.dep.is_safe_name(p.base) }
 }
 
+test "damaged build info" (seed: u64, mut random: std.Tape) {
+    let text = "pkgbase = b\n\tpkgver = 2\n\tpkgrel = 3\n\tepoch = 1\n\tarch = x86_64\n\tdepends_x86_64 = here\n\tsource = a::git+https://h/x#branch=y\n\npkgname = one\n\tprovides = x=1\n\npkgname = two\n"
+    let s = argghh.srcinfo.parse(damaged_text(mut random, text, "é = _ \n pkgbase pkgname\t= ../x -x :: :// # ? + git+ #branch=")) catch { argghh.app.Stop { .. } => return }
+    assert argghh.dep.is_safe_name(s.base)
+    for p in s.as_packages(["x86_64"]) { assert argghh.dep.is_safe_name(p.name) && p.base == s.base }
+    for x in s.list("source") { let _ = argghh.vcs.parse_source(x.value) }
+}
+
 test "damaged settings" (seed: u64, mut random: std.Tape) {
     let c = argghh.config.Config.defaults()
     let values = ["true", "\"yes\"", "\"\"", "3", "-1", "1.5", "null", "[1]", "\"150\""]
@@ -92,6 +100,12 @@ test "damaged pacman.conf" (seed: u64) {
         let conf = argghh.pacconf.load("/etc/pacman.conf") catch { argghh.pacconf.Unreadable { .. } => return }
         assert conf.db_path.ends_with("/") && conf.architectures.len() < 1000
     }
+}
+
+test "any number menu answer" (seed: u64, mut random: std.Tape) {
+    let c = argghh.ranges.parse(damaged_text(mut random, "1 2-4 ^5 all", "- ^ ^^ -- 18446744073709551615 é , ^-"))
+    let n = random.pick(10)
+    assert (!c.includes(n) || c.selects_numbers()) && (!c.excludes(n) || !c.is_positive())
 }
 
 test "any versions, globs and dependencies" (seed: u64, mut random: std.Tape) {

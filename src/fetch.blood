@@ -1,0 +1,81 @@
+/// Getting build files: Git checkouts from the AUR and Arch's own packaging, and single PKGBUILDs.
+namespace argghh.fetch
+
+pub fn argghh.app.App.git_argv(a: argghh.app.App, dir: str, words: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["env", "-u", "GIT_WORK_TREE", "-u", "GIT_DIR", "GIT_TERMINAL_PROMPT=0", a.cfg.text("gitbin")]
+    argv.append_move(argghh.app.words(a.cfg.text("gitflags")))
+    if dir != "" {
+        argv.push("-C")
+        argv.push(dir.clone())
+    }
+    argv.append_cloned(words)
+    a.as_user(argv, "")
+}
+
+pub fn argghh.app.App.git(a: argghh.app.App, dir: str, words: Vec<str>) -> argghh.app.Captured needs { std.sys.Process } {
+    argghh.app.capture(a.git_argv(dir, words), "")
+}
+
+/// The commit of a build folder that the AUR had when it was last asked. Empty without a folder.
+pub fn commit(a: argghh.app.App, base: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let dir = std.path.join(a.cfg.text("buildDir"), base)
+    if !(std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) { return "" }
+    let found = a.git(dir, ["rev-parse", "--verify", "--quiet", "@{upstream}"])
+    if found.code == 0 { found.stdout.trim().clone() } else { "" }
+}
+
+/// Whether the build files on disk are at least this new, and may be used.
+pub fn is_current(a: argghh.app.App, base: str, version: str) -> bool needs { std.sys.Fs } {
+    if a.cfg.text("redownload") == "all" { return false }
+    let read: Result<argghh.srcinfo.Srcinfo, argghh.app.Stop> = try argghh.srcinfo.read(std.path.join(a.cfg.text("buildDir"), base))
+    match read {
+        .Ok(s) => argghh.vercmp.compare(s.version(), version) >= 0,
+        .Err(_) => false,
+    }
+}
+
+/// Whether `dir` is what a clone leaves behind when it is killed: a repository with nothing beside it, no branch that
+/// follows the AUR, and no commit that isn't from there.
+priv fn is_unfinished(a: argghh.app.App, dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    if entries.len() != 1 || entries[0].name != ".git" { return false }
+    if a.git(dir, ["rev-parse", "--verify", "--quiet", "HEAD"]).code != 0 { return true }
+    if a.git(dir, ["rev-parse", "--verify", "--quiet", "@{upstream}"]).code == 0 { return false }
+    a.git(dir, ["rev-list", "--count", "HEAD", "--not", "--remotes"]).stdout.trim() == "0"
+}
+
+/// Runs Git with a bundle standing in for `url`, which is still what Git writes in the folder's settings.
+priv fn git_from(a: argghh.app.App, bundle: str, url: str, dir: str, words: Vec<str>) -> bool needs { std.sys.Process } {
+    if bundle == "" { return false }
+    let argv: Vec<str> = ["-c", "url.$bundle.insteadOf=$url"]
+    argv.append_cloned(words)
+    a.git(dir, argv).code == 0
+}
+
+/// Clones `url` into `into/name`, or updates what is already there. True when it was cloned.
+/// With the path of a `bundle`, Git reads that and only asks the network when it doesn't fit.
+pub fn repository(a: argghh.app.App, url: str, folder: argghh.names.PkgName, into: str, replace: bool, extra: Vec<str>, bundle: str = "") -> bool needs { std.sys.Process, std.sys.Fs } fails { argghh.app.Stop } {
+    let name = folder.text()
+    let dir = folder.folder_in(into)
+    let force = replace
+    let present = std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false
+    if present && !force {
+        let pull: Vec<str> = ["pull", "--rebase", "--autostash"]
+        let pulled = if git_from(a, bundle, url, dir, ["fetch"]) { a.git(dir, ["rebase", "--autostash"]) } else { a.git(dir, pull) }
+        if pulled.code == 0 { return false }
+        if !is_unfinished(a, dir) { fail argghh.app.stop("error fetching $name: ${pulled.stderr.trim()}") }
+        force = true
+    }
+    if (force || present) && (std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => fail argghh.app.stop("could not remove $dir") }
+    }
+    let words: Vec<str> = ["clone", "--no-progress"]
+    words.append_cloned(extra)
+    words.push("--")
+    words.push(url.clone())
+    words.push(name.clone())
+    if git_from(a, bundle, url, into, words) { return true }
+    let cloned = a.git(into, words)
+    if cloned.code != 0 { fail argghh.app.stop("error fetching $name: ${cloned.stderr.trim()}") }
+    true
+}

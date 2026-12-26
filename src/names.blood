@@ -1,0 +1,15 @@
+/// Names that come from outside, such as from the AUR or a `.SRCINFO`, once they are known to be harmless.
+namespace argghh.names
+
+/// A package name that can't leave a folder or turn into an option. Only `check` makes one.
+pub struct PkgName { priv text: str }
+
+pub fn PkgName.check(text: str) -> PkgName fails { argghh.app.Stop } {
+    if !argghh.dep.is_safe_name(text) { fail argghh.app.stop("invalid folder name: ${std.json.encode(text)}") }
+    PkgName { text: text.clone() }
+}
+
+pub fn PkgName.text(n: PkgName) -> str { n.text.clone() }
+
+/// The folder of this package below `root`.
+pub fn PkgName.folder_in(n: PkgName, root: str) -> str { std.path.join(root, n.text) }

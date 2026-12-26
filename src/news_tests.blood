@@ -1,0 +1,22 @@
+namespace argghh.news
+
+test "damaged news" (seed: u64, mut random: std.Tape) {
+    let text = "<rss><item><title>A &amp; B</title><pubDate>Sat, 21 Jun 2025 18:09:08 +0000</pubDate><description>&lt;p&gt;Hi &lt;code&gt;x&lt;/code&gt;&#8217;&lt;/p&gt;</description></item></rss>"
+    let feed = argghh.fuzz.damaged_text(mut random, text, "é &é; & &#&#x; &#xffffffffffffffffff; &#55296; < > <item> </item> 99999999999999999 -9223372036854775808 9223372036854775807")
+    assert unescape(feed).len() <= feed.len()
+    let at: u64 = 0
+    while between(feed, "item", at) is .Some(found) {
+        assert found.1 > at
+        at = found.1
+        let when = parse_date((between(found.0, "pubDate", 0) ?? ("", 0)).0)
+        if when is .Some(w) { assert argghh.clock.day(w, time.TimeZone.utc()) != "" }
+        let color = random.bool()
+        assert plain(unescape((between(found.0, "description", 0) ?? ("", 0)).0), color).contains("\u{1b}") == color
+    }
+}
+
+test "any numbers in a date" (seed: u64, mut random: std.Tape) {
+    let n: Vec<str> = ["${if random.bool() { random.int_span(-1, 61) } else { random.draw<i64>() }}" for _i in 0..6]
+    let when = parse_date("Sat, ${n[0]} Jun ${n[1]} ${n[2]}:${n[3]}:${n[4]} +${n[5]}") ?? 0
+    assert when > -62_200_000_000 && when < 253_500_000_000
+}

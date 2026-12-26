@@ -1,0 +1,51 @@
+/// Answers to number menus: `1 2 3`, `1-3`, `^4` and words such as `all`.
+namespace argghh.ranges
+
+@derive(Copy)
+struct Range {
+    low: u64
+    high: u64
+}
+
+pub struct Choice {
+    include: Vec<Range> = []
+    exclude: Vec<Range> = []
+    words: Vec<str> = []
+    not_words: Vec<str> = []
+}
+
+pub fn parse(text: str) -> Choice {
+    let c = Choice {}
+    for raw in argghh.app.words(text.replace(",", " ")) {
+        let negated = raw.starts_with("^")
+        let word = if negated { raw[1..].clone() } else { raw.clone() }
+        let ends = word.split("-")
+        let low: Option<u64> = try std.num.parse_u64(ends[0])
+        let high: Option<u64> = if ends.len() == 2 { try std.num.parse_u64(ends[1]) } else { low }
+        if low is .Some(x) && ends.len() <= 2 {
+            if high is .Some(y) {
+                let r = Range { low: std.num.min(x, y), high: std.num.max(x, y) }
+                if negated { c.exclude.push(r) } else { c.include.push(r) }
+                continue
+            }
+        }
+        let lower = std.text.lower(word)
+        if negated { c.not_words.push(lower) } else { c.words.push(lower) }
+    }
+    c
+}
+
+priv fn holds(ranges: Vec<Range>, n: u64) -> bool { ranges.any({ r => n >= r.low && n <= r.high }) }
+
+pub fn Choice.includes(c: Choice, n: u64) -> bool { holds(c.include, n) }
+
+pub fn Choice.excludes(c: Choice, n: u64) -> bool { holds(c.exclude, n) }
+
+pub fn Choice.says(c: Choice, word: str) -> bool { c.words.contains(word) }
+
+/// True unless something was excluded with `^`.
+pub fn Choice.is_positive(c: Choice) -> bool { c.exclude.len() == 0 && c.not_words.len() == 0 }
+
+pub fn Choice.selects_numbers(c: Choice) -> bool { c.include.len() > 0 }
+
+pub fn Choice.is_empty(c: Choice) -> bool { c.is_positive() && c.include.len() == 0 && c.words.len() == 0 }
