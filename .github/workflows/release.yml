@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 10
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git clang curl python
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The tag is the version in the source
+        run: grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/app.blood
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22 --root /opt/blood
+          echo /opt/blood/bin >> "$GITHUB_PATH"
+      - name: Build the package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          runuser -u builder -- env HOME=/home/builder PATH="$PATH" make build package
+      - name: Install it
+        run: bash scripts/verify/package-steps
+      # GitHub renames files that start with a dot.
+      - run: mv build/aur/.SRCINFO build/aur/SRCINFO
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: build/aur
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
