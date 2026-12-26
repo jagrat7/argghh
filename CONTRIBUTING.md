@@ -39,8 +39,7 @@ just verify   # compare with yay and pacman, changes nothing on your system
 
 ## Releasing
 
-1. Open [Release](https://github.com/jagrat7/argghh/actions/workflows/release.yml), press **Run workflow**, and pick patch, minor or major.
-2. When it asks, approve the AUR part.
+Open [Release](https://github.com/jagrat7/argghh/actions/workflows/release.yml), press **Run workflow**, and pick patch, minor or major.
 
 It runs every check, builds the package and tests it in a clean Arch container. Then it publishes the GitHub release, puts the new version on `main` and updates [`argghh-bin`](https://aur.archlinux.org/packages/argghh-bin).
 

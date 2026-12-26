@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     timeout-minutes: 10
-    # Holds AUR_SSH_PRIVATE_KEY, waits for approval and only runs from main.
+    # Holds AUR_SSH_PRIVATE_KEY, and only runs from main.
     environment: aur
     steps:
       - name: Install tools
