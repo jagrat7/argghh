@@ -36,6 +36,10 @@ jobs:
     needs: quick
     runs-on: ubuntu-latest
     container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        steps: [container-steps, password-steps]
     steps:
       - name: Install tools
         run: |
@@ -57,4 +61,4 @@ jobs:
       - name: Install real packages
         run: |
           install -m755 build/argh /usr/bin/argh
-          bash scripts/verify/container-steps
+          bash scripts/verify/${{ matrix.steps }}

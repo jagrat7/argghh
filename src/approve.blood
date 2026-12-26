@@ -77,7 +77,7 @@ pub fn ask_pacman(a: argghh.app.App, targets: Vec<str>, upgrade: bool, excluded:
     args.targets = targets.clone()
     let argv: Vec<str> = ["env", "LC_ALL=C"]
     argv.append_move(a.pacman_argv(args, true))
-    let at = argv.find_index({ w => w == "--config" }) ?? argv.len()
+    let at = argv.find_index({ w => w.starts_with("--config=") }) ?? argv.len()
     let whole: Vec<str> = [argv[i].clone() for i in 0..at]
     whole.append_move(["--print-format", "%r/%n %v %s"])
     for i in at..argv.len() { whole.push(argv[i].clone()) }
@@ -253,7 +253,7 @@ pub fn remove(mut a: argghh.app.App, args: argghh.args.Args) -> u8 needs { std.s
     exact.remove("s recursive u unneeded c cascade")
     exact.targets = move names
     loop {
-        a.get_ready()?
+        a.get_ready(.Some(exact.clone()))?
         if !a.is_locked() { break }
     }
     let same = a.cfg.noconfirm || databases(a) == before

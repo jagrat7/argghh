@@ -1,8 +1,9 @@
 #!/bin/bash
 # Real installs in a disposable Arch container: argghh builds and installs packages, and pacman confirms them.
-# usage: container-test    Needs podman and build/argh. Nothing on this machine changes.
+# usage: container-test [container-steps|password-steps]    Needs podman and build/argh. Nothing on this machine changes.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+steps=${1:-container-steps}
 mkdir -p "$root/build/verify"
 exec podman run --rm -i -v "$root/build/argh:/usr/bin/argh:ro" -v "$root/scripts/verify:/verify:ro" \
-  docker.io/library/archlinux:base-devel bash /verify/container-steps 2>&1 | tee "$root/build/verify/container.log" | grep -E '^(ok|FAIL|STEP|[0-9]+ of)' 
+  docker.io/library/archlinux:base-devel bash "/verify/$steps" 2>&1 | tee "$root/build/verify/$steps.log" | grep -E '^(ok|FAIL|STEP|[0-9]+ of)'

@@ -18,7 +18,8 @@ build make=-Bi=names
 source src pkgbuild=-G=names
 news=-Pw=
 stats statistics=-Ps=
-config settings=-Pg="#
+config settings=-Pg=
+setup=-Y --setup="#
 
 /// Options as they can be typed, and what they come down to.
 const OPTIONS: str = r#"--yes=--noconfirm
@@ -54,7 +55,7 @@ test "every word does what its flags do, with options anywhere" (seed: u64, mut 
     let targets: Vec<str> = if row[2] == "" { [] } else { [some_name(mut random) for _i in 0..random.pick(3) + 1] }
     let before: Vec<str> = []
     let after: Vec<str> = []
-    let plain: Vec<str> = [row[1].clone()]
+    let plain = row[1].split(" ")
     for _ in 0..random.pick(4) {
         let option = OPTIONS.lines()[random.pick(OPTIONS.lines().len())].clone()
         // Of these two the last one counts, and the order isn't kept here.
