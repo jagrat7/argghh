@@ -49,7 +49,7 @@ Packages, build files, conflicts and PGP keys are all on one screen, and you ans
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="doc/images/speed-dark.png">
-    <img src="doc/images/speed-light.png" width="560" alt="Median times for argh, yay and paru. Install from the AUR until the build starts: 945, 1702 and 1793 ms. List upgrades: 350, 1035 and 678 ms. Search with the AUR: 369, 687 and 527 ms. Details of one package: 1.8, 332 and 160 ms.">
+    <img src="doc/images/speed-light.png" width="560" alt="Median times for argh, yay and paru. Install from the AUR until the build starts: 953, 1708 and 1804 ms. List upgrades: 355, 985 and 668 ms. Search with the AUR: 351, 671 and 536 ms. Details of one package: 1.9, 330 and 164 ms.">
   </picture>
 </p>
 
