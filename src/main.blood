@@ -1,0 +1,251 @@
+namespace argghh
+
+priv fn first_dir(options: Vec<str>) -> str needs { std.sys.Fs } {
+    for dir in options {
+        if dir == "" { continue }
+        let made = try std.sys.Fs.make_dir_all(dir)
+        if made.is_ok() { return dir.clone() }
+    }
+    ""
+}
+
+priv fn under(variable: str, rest: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var(variable) ?? ""
+    if base == "" { "" } else { std.path.join(base, rest) }
+}
+
+/// The cache folder of the user who called sudo, made by that user so that they can write to it.
+priv fn user_cache(user: str) -> str needs { std.sys.Process } fails { argghh.app.Stop } {
+    let passwd = argghh.app.capture(["getent", "passwd", "--", user.clone()], "")
+    for line in passwd.stdout.lines() {
+        let f = line.split(":")
+        if f.len() < 7 || f[0] != user { continue }
+        let dir = std.path.join(f[5], ".cache/argh")
+        if argghh.app.capture(["runuser", "-u", user.clone(), "--", "mkdir", "-p", dir.clone()], "").code == 0 { return dir }
+    }
+    fail argghh.app.stop("no cache folder could be made for $user")
+}
+
+priv fn pick_sudo(mut c: argghh.config.Config) needs { std.sys.Env, std.sys.Fs } fails { argghh.app.Stop } {
+    let auth = std.sys.Env.var("PACMAN_AUTH") ?? ""
+    if auth != "" {
+        c.set("sudobin", auth)
+        if auth != "sudo" {
+            c.set("sudoflags", "")
+            c.set("sudoloop", "false")
+        }
+    }
+    let wanted = c.text("sudobin")
+    for bin in [wanted.clone(), "sudo"] {
+        if std.sys.which(bin, .BinaryOnly).is_some() {
+            c.set("sudobin", bin)
+            return
+        }
+    }
+    c.set("sudoflags", "")
+    c.set("sudoloop", "false")
+    for bin in ["run0", "doas", "pkexec", "su"] {
+        if std.sys.which(bin, .BinaryOnly).is_some() {
+            c.set("sudobin", bin)
+            return
+        }
+    }
+    fail argghh.app.stop("unable to find a privilege elevator, config value: $wanted")
+}
+
+priv fn start(words: Vec<str>) -> argghh.app.App needs { std.sys.Host, std.os.Libc, argghh.net.C } fails { argghh.app.Stop } {
+    let args = argghh.args.parse(words) catch { argghh.args.Failure { message } => fail argghh.app.stop(message) }
+    if args.has("-") {
+        if std.sys.Stdio.is_tty(0) { fail argghh.app.stop("argument '-' specified without input on stdin") }
+        let piped = std.sys.Stdio.read_all_bytes(16_777_216) catch { std.sys.IoError { .. } => fail argghh.app.stop("standard input could not be read") }
+        for name in argghh.db.lines_of(piped) { if name.trim() != "" { args.targets.push(name.trim().clone()) } }
+        args.remove("-")
+        let terminal = argghh.net.C.open(c"/dev/tty", 2)
+        if terminal >= 0 { let _ = argghh.net.C.dup2(terminal, 0) }
+    }
+    let cfg = argghh.config.Config.defaults()
+    let config_dir = if under("XDG_CONFIG_HOME", "argh") != "" { under("XDG_CONFIG_HOME", "argh") } else { under("HOME", ".config/argh") }
+    let config_path = if config_dir == "" { "" } else { std.path.join(config_dir, "config.json") }
+    let root = argghh.app.is_root()
+    let sudo_user = std.sys.Env.var("SUDO_USER") ?? std.sys.Env.var("DOAS_USER") ?? ""
+    let cache = if root && sudo_user == "" {
+        "/var/cache/argh"
+    } else if root {
+        user_cache(sudo_user)?
+    } else {
+        first_dir([under("XDG_CACHE_HOME", "argh"), under("HOME", ".cache/argh")])
+    }
+    if cache == "" { fail argghh.app.stop("no cache folder: set HOME or XDG_CACHE_HOME") }
+    cfg.set("buildDir", cache)
+    cfg.set("version", argghh.app.VERSION)
+    if config_path != "" && (std.sys.Fs.exists(config_path) ?? false) {
+        let text = std.sys.Fs.read_text(config_path) catch { _ => fail argghh.app.stop("failed to open config file '$config_path'") }
+        cfg.read_json(text) catch { _ => std.sys.Stdio.eprintln("failed to read config file '$config_path'") }
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let zone = argghh.clock.zone()
+    if args.has("debug") { cfg.set("debug", "true") }
+    let script = argghh.script.load(mut cfg, config_path, std.sys.Stdio.is_tty(1), now, zone)?
+    let build_dir = std.sys.Env.var("AURDEST") ?? ""
+    if build_dir != "" { cfg.set("buildDir", build_dir) }
+    cfg.expand()
+    cfg.take_options(mut args)
+    pick_sudo(mut cfg)?
+    let conf = argghh.pacconf.load(cfg.text("pacmanconf")) catch {
+        argghh.pacconf.Unreadable { path } => fail argghh.app.stop("config file $path could not be read")
+    }
+    if args.last("root r") is .Some(value) {
+        conf.root = value.clone()
+        conf.db_path = std.path.join(value, "var/lib/pacman/")
+    }
+    if args.last("dbpath b") is .Some(value) { conf.db_path = if value.ends_with("/") { value.clone() } else { "$value/" } }
+    conf.architectures.append_move(args.values("arch"))
+    conf.ignore_pkgs.append_move(args.values("ignore"))
+    conf.ignore_groups.append_move(args.values("ignoregroup"))
+    let caches = args.values("cachedir")
+    if caches.len() > 0 { conf.cache_dirs = move caches }
+    let terminal = std.sys.Stdio.is_tty(1)
+    let color = match args.last("color") ?? "" {
+        "always" => true,
+        "never" => false,
+        "auto" => terminal,
+        _ => conf.color && terminal,
+    }
+    let columns: u64 = 0
+    if terminal {
+        let size: Option<std.sys.Winsize> = try std.os.term_winsize(1)
+        if size is .Some(w) { columns = w.cols.to_u64() }
+    }
+    if std.sys.Env.var("COLUMNS") is .Some(text) { columns = std.num.parse_u64(text) ?? columns }
+    argghh.app.App {
+        out: argghh.term.Out { color, debug: cfg.on("debug") },
+        cfg: move cfg,
+        args: move args,
+        conf: move conf,
+        cache,
+        config_path,
+        now,
+        zone,
+        sources: script.sources.clone(),
+        script: script.engine.clone(),
+        columns,
+        sudo_user,
+    }
+}
+
+priv fn show(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if a.args.has("d defaultconfig") {
+        a.out.text(argghh.config.Config.defaults().to_json())
+    } else if a.args.has("g currentconfig") {
+        a.out.text(a.cfg.to_json())
+    } else if a.args.has("w news") {
+        argghh.news.run(mut a)?
+    } else if a.args.has("c complete") {
+        argghh.extras.completion(mut a)?
+    } else if a.args.has("s stats") {
+        argghh.stats.run(mut a)?
+    }
+    0
+}
+
+priv fn sync(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if a.args.has("s search") {
+        let l = a.open_local()?
+        let (r, hits, _) = argghh.search.run(mut a, a.args.targets.clone())
+        defer argghh.db.close(move r)
+        argghh.search.print(mut a, r, l, hits, if a.args.has("q quiet") { .Names } else { .Full })
+        return 0
+    }
+    if a.args.has("p print print-format") { return a.become_pacman() }
+    if a.args.has("c clean") { return argghh.extras.clean(mut a)? }
+    if a.args.has("l list") { return argghh.extras.list(mut a)? }
+    if a.args.has("g groups") { return a.become_pacman() }
+    if a.args.has("i info") { return argghh.info.run(mut a)? }
+    if a.args.has("u sysupgrade") || a.args.targets.len() > 0 {
+        argghh.sync.install(mut a)?
+        return 0
+    }
+    if a.args.has("y refresh") {
+        let code = a.become_pacman()
+        if code == 0 { argghh.db.close(a.open_repos()) }
+        return code
+    }
+    0
+}
+
+priv fn run(mut a: argghh.app.App) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if a.args.is("V version") {
+        a.out.line("argh v${argghh.app.VERSION}")
+        return 0
+    }
+    if a.args.has("h help") {
+        let .Some(page) = argghh.help.page(a.args.op, a.args.command) else { return a.become_pacman() }
+        a.out.text(page)
+        return 0
+    }
+    if a.args.is("Q query") && a.args.has("u upgrades") { return argghh.upgrade.list(mut a)? }
+    if a.args.is("Q query") { if argghh.query.local(mut a) is .Some(code) { return code } }
+    if a.args.is("R remove") {
+        let args = a.args.clone()
+        let code = a.pacman(args, a.cfg.noconfirm)
+        if code == 0 {
+            let store = argghh.vcs.load(a.vcs_path())?
+            store.forget(a.args.targets)
+        }
+        return code
+    }
+    if a.args.is("S sync") { return sync(mut a)? }
+    if a.args.is("B build") {
+        argghh.sync.build(mut a)?
+        return 0
+    }
+    if a.args.is("G getpkgbuild") { return argghh.extras.get(mut a)? }
+    if a.args.is("P show") { return show(mut a)? }
+    if a.args.is("W web") {
+        if a.args.has("v vote") { argghh.extras.vote(mut a, true)? } else if a.args.has("u unvote") { argghh.extras.vote(mut a, false)? }
+        return 0
+    }
+    if a.args.is("Y yay argh") {
+        if a.args.has("gendb") {
+            argghh.sync.record_commits(mut a)?
+        } else if a.args.has("c clean") {
+            return argghh.extras.remove_hanging(mut a)?
+        } else if a.args.targets.len() > 0 {
+            argghh.sync.pick(mut a)?
+        }
+        return 0
+    }
+    a.become_pacman()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.Unsafe, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { argghh.net.C, argghh.net.Curl } {
+            let a = start(std.os.args()) catch {
+                argghh.app.Stop { message, code } => {
+                    if message != "" { std.sys.Stdio.eprintln(" -> $message") }
+                    return code
+                }
+            }
+            if a.cfg.save && a.config_path != "" {
+                let folder = std.path.parent(a.config_path) ?? "/"
+                let made = try std.sys.Fs.make_dir_all(folder)
+                let saved = try std.sys.Fs.write_durable(a.config_path, a.cfg.to_json(), .Ordered)
+                if made.is_err() || saved.is_err() { std.sys.Stdio.eprintln(" -> could not save ${a.config_path}") }
+                if a.cache.ends_with("/.cache/argh") && folder.starts_with(a.cache[..a.cache.len() - 11].clone()) { a.hand_back([folder]) }
+            }
+            if argghh.app.is_root() { std.sys.Stdio.eprintln(" -> Avoid running argh as root/sudo.") }
+            let renewing = a.start_sudo_loop()
+            let code = run(mut a) catch {
+                argghh.app.Stop { message, code } => {
+                    if message != "" { a.out.error(message) }
+                    code
+                }
+            }
+            a.hand_back([std.path.join(a.cache, ".index"), a.vcs_path(), "${a.vcs_path()}.lock", std.path.join(a.cache, "completion.cache")])
+            argghh.app.stop_sudo_loop(move renewing)
+            a.out.flush()
+            code
+        }
+    }
+}

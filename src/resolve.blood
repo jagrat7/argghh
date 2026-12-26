@@ -1,0 +1,397 @@
+/// Works out everything an install needs, from installed packages, the repositories and the AUR.
+namespace argghh.resolve
+
+@derive(Copy)
+pub struct Options {
+    noconfirm: bool = false
+    no_deps: bool = false
+    no_check: bool = false
+    needed: bool = false
+}
+
+pub struct Resolver {
+    local: argghh.db.Local
+    installed: Vec<argghh.db.Installed>
+    own: argghh.pkgrepo.Index
+    options: Options
+    aur: argghh.aur.Lookup
+    files: argghh.incoming.Incoming
+    graph: argghh.graph.Graph = argghh.graph.Graph {}
+    chosen: Map<str, argghh.aur.Pkg> = Map.new()
+    rebuild: Set<str> = Set.new()
+}
+
+pub fn build_info(p: argghh.aur.Pkg, reason: argghh.graph.Reason) -> argghh.graph.Info {
+    argghh.graph.Info {
+        source: .Aur,
+        reason,
+        version: p.version.clone(),
+        base: p.base.clone(),
+        modified: p.last_modified,
+        maintainer: p.maintainer.clone(),
+    }
+}
+
+pub fn Resolver.reason(s: Resolver, name: str) -> argghh.graph.Reason {
+    for p in s.installed { if p.name == name { return if p.explicit { .Explicit } else { .Dep } } }
+    .Explicit
+}
+
+priv fn Resolver.is_met(s: Resolver, dep: argghh.dep.Dep) -> bool {
+    if s.local.version(dep.name) is .Some(v) { if dep.names(dep.name, v) { return true } }
+    for p in s.installed { for given in p.provides { if dep.provided_by(given) { return true } } }
+    false
+}
+
+/// The installed AUR package that meets `dep` and has to be rebuilt too.
+priv fn Resolver.rebuilt_by(s: Resolver, dep: argghh.dep.Dep) -> Option<str> {
+    for p in s.installed {
+        if !s.rebuild.contains(p.name) { continue }
+        if dep.names(p.name, p.version) { return .Some(p.name.clone()) }
+        for given in p.provides { if dep.provided_by_aur(given, p.version) { return .Some(p.name.clone()) } }
+    }
+    .None
+}
+
+priv fn pick_number(mut a: argghh.app.App, count: u64) -> u64 needs { std.sys.Stdio } fails { argghh.app.Stop } {
+    loop {
+        a.out.line("\nEnter a number (default=1): ")
+        if a.cfg.noconfirm {
+            a.out.line("1")
+            return 0
+        }
+        a.out.flush()
+        let .Some(line) = argghh.term.read_line() else { fail argghh.app.stop("no answer, so nothing was installed") }
+        let answer = line.trim().clone()
+        if answer == "" { return 0 }
+        let n: Option<u64> = try std.num.parse_u64(answer)
+        match n {
+            .Some(v) if v >= 1 && v <= count => return v - 1,
+            .Some(v) => a.out.error("invalid value: $v is not between 1 and $count"),
+            .None => a.out.error("invalid number: $answer"),
+        }
+    }
+}
+
+/// The repository package that meets `dep`. Asks when several provide it and none is installed.
+pub fn Resolver.sync_match(s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, dep: argghh.dep.Dep, only: Option<u64>, asked_for: bool) -> Option<argghh.db.Ref> needs { std.sys.Stdio } fails { argghh.app.Stop } {
+    let found = r.satisfiers(dep, only)
+    if found.len() == 0 { return .None }
+    if found.len() == 1 { return .Some(found[0]) }
+    for p in found { if s.local.has(r.text(p, argghh.db.NAME)) { return .Some(p) } }
+    if !asked_for && a.asks_once() {
+        let others: Vec<str> = [r.text(found[i], argghh.db.NAME) for i in 1..found.len()]
+        let note = "${a.out.bold("${dep.show()}:")} ${r.text(found[0], argghh.db.NAME)} (or install one of these first: ${std.text.join(others, ", ")})"
+        if !a.notes.contains(note) { a.notes.push(note) }
+        return .Some(found[0])
+    }
+    let menu = a.out.bold("There are ${found.len()} providers available for ${dep.show()}:")
+    let repo = r.names.len()
+    for i in 0..found.len() {
+        if found[i].repo != repo {
+            repo = found[i].repo
+            menu.push("\n${a.out.operation_text("Repository ${r.names[repo]}\n    ")}")
+        }
+        menu.push("${i + 1}) ${r.text(found[i], argghh.db.NAME)} ")
+    }
+    a.out.operation(menu)
+    .Some(found[pick_number(mut a, found.len())?])
+}
+
+/// A failed lookup stops the install. Going on would treat packages as absent and offer others in their place.
+priv fn unreachable(reason: str) -> argghh.app.Stop { argghh.app.stop("the AUR could not be asked, so nothing was installed: $reason") }
+
+priv fn learn_while_downloading(mut aur: argghh.aur.Lookup, mut files: argghh.incoming.Incoming, names: Vec<str>) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.aur.Failed } {
+    aur.learn(names, { mut session =>
+        files.advance(mut session)
+        true
+    })?
+}
+
+/// Asks the AUR about packages that will probably be installed. Looks for their build files at the same time,
+/// under the guess that a package is built from a base of the same name, and downloads them as soon as they are known.
+priv fn Resolver.learn(mut s: Resolver, mut a: argghh.app.App, names: Vec<str>) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    for n in names { if !s.aur.asked.contains(n) { s.files.look(mut s.aur.session, n) } }
+    learn_while_downloading(mut s.aur, mut s.files, names) catch { argghh.aur.Failed { reason } => fail unreachable(reason) }
+    for n in names { if s.aur.known.lookup(n) is .Some(p) { s.download(a, p) } }
+}
+
+/// Starts downloading the build files of a package, unless they are here already.
+priv fn Resolver.download(mut s: Resolver, a: argghh.app.App, p: argghh.aur.Pkg) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } {
+    if s.files.has(p.base) || argghh.fetch.is_current(a, p.base, p.version) { return }
+    s.files.want(mut s.aur.session, p.base, argghh.fetch.commit(a, p.base))
+}
+
+priv fn Resolver.dependencies(s: Resolver, p: argghh.aur.Pkg) -> Vec<(str, argghh.graph.Reason)> {
+    let out: Vec<(str, argghh.graph.Reason)> = [(d.clone(), argghh.graph.Reason.MakeDep) for d in p.make_depends]
+    if s.options.no_deps { return out }
+    for d in p.depends { out.push((d.clone(), .Dep)) }
+    if !s.options.no_check { for d in p.check_depends { out.push((d.clone(), .CheckDep)) } }
+    out
+}
+
+/// Fetches the AUR packages below `start`, one request per level instead of one per package.
+priv fn Resolver.look_ahead(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, start: Vec<argghh.aur.Pkg>) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let level = start.clone()
+    let visited: Set<str> = Set.new()
+    while level.len() > 0 {
+        let wanted: Vec<str> = []
+        for p in level {
+            for d in s.dependencies(p) {
+                let dep = argghh.dep.parse(d.0)
+                if !visited.insert(dep.name.clone()) { continue }
+                if s.is_met(dep) && !s.rebuilt_by(dep).is_some() { continue }
+                if r.satisfiers(dep, .None).len() > 0 || s.own.get(dep.name).is_some() { continue }
+                wanted.push(dep.name.clone())
+            }
+        }
+        s.learn(mut a, wanted)?
+        let absent: Vec<str> = [n.clone() for n in wanted if !s.aur.known.contains(n)]
+        s.aur.learn_providers(absent) catch { argghh.aur.Failed { reason } => fail unreachable(reason) }
+        let next: Vec<argghh.aur.Pkg> = []
+        for n in wanted {
+            let names = s.aur.providers.lookup(n) ?? [n.clone()]
+            if names.len() != 1 { continue }
+            if s.aur.known.lookup(names[0]) is .Some(p) { next.push(p.clone()) }
+        }
+        level = move next
+    }
+}
+
+/// The AUR package for `dep`: by name, by an earlier choice, or by what provides it.
+priv fn Resolver.aur_match(mut s: Resolver, mut a: argghh.app.App, text: str) -> Option<argghh.aur.Pkg> needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if s.chosen.lookup(text) is .Some(p) { return .Some(p) }
+    let dep = argghh.dep.parse(text)
+    s.learn(mut a, [dep.name.clone()])?
+    let options: Vec<argghh.aur.Pkg> = []
+    if s.aur.known.lookup(dep.name) is .Some(p) { if dep.met_by_aur(p) { options.push(p.clone()) } }
+    if options.len() == 0 {
+        s.aur.learn_providers([dep.name.clone()]) catch { argghh.aur.Failed { reason } => fail unreachable(reason) }
+        for name in s.aur.providers.lookup(dep.name) ?? [] {
+            if s.aur.known.lookup(name) is .Some(p) { if dep.met_by_aur(p) { options.push(p.clone()) } }
+        }
+    }
+    if options.len() == 0 { return .None }
+    let at: u64 = 0
+    if options.len() > 1 {
+        let menu = "${a.out.bold("There are ${options.len()} providers available for $text:")}\n${a.out.operation_text("Repository AUR\n    ")}"
+        for i in 0..options.len() { menu.push("${i + 1}) ${options[i].name} ") }
+        a.out.operation(menu)
+        at = pick_number(mut a, options.len())?
+    }
+    s.chosen.insert(text.clone(), options[at].clone())
+    .Some(options[at].clone())
+}
+
+priv fn Resolver.add_built(mut s: Resolver, p: argghh.aur.Pkg, info: argghh.graph.Info) {
+    s.graph.add(p.name)
+    for given in p.provides { s.graph.provide_name(given, p.name) }
+    s.graph.offer(p.name, info)
+}
+
+priv fn Resolver.needs(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, p: argghh.aur.Pkg) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let seen: Set<str> = Set.new()
+    for d in s.dependencies(p) {
+        if !seen.insert("${d.1.label()} ${d.0}") { continue }
+        s.need(mut a, r, p.name, d.0, d.1)?
+    }
+}
+
+priv fn Resolver.need(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, parent: str, text: str, reason: argghh.graph.Reason) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let dep = argghh.dep.parse(text)
+    s.graph.pin(parent, dep, dep.op != "" && s.is_met(dep))
+    if s.graph.has(dep.name) {
+        let _ = s.graph.need(dep.name, parent)
+        return
+    }
+    if s.graph.provider(dep.name) is .Some(p) {
+        if dep.provided_by_aur(p.given, p.version) {
+            let _ = s.graph.need(p.name, parent)
+            return
+        }
+    }
+    let again = s.rebuilt_by(dep)
+    if !again.is_some() {
+        if s.is_met(dep) { return }
+        if s.sync_match(mut a, r, dep, .None, false)? is .Some(p) {
+            let name = r.text(p, argghh.db.NAME)
+            let _ = s.graph.need(name, parent)
+            s.graph.offer(name, argghh.graph.Info {
+                source: .Sync,
+                reason,
+                version: r.text(p, argghh.db.VERSION),
+                repo: r.names[p.repo].clone(),
+            })
+            return
+        }
+    }
+    if s.own.get(dep.name) is .Some(i) {
+        let entry = s.own.entries[i].clone()
+        for p in entry.info.as_packages(a.conf.architectures) {
+            if !dep.met_by_aur(p) { continue }
+            let kept = if s.local.has(p.name) && s.reason(p.name) < reason { s.reason(p.name) } else { reason }
+            s.add_own(mut a, r, entry, p, own_info(entry, p, kept))?
+            let _ = s.graph.need(p.name, parent)
+            return
+        }
+    }
+    let asked = again ?? text.clone()
+    let .Some(p) = s.aur_match(mut a, asked)? else {
+        let users = s.graph.wanted_by(dep.name)
+        if !users.contains(parent) { users.push(parent.clone()) }
+        a.out.error("No AUR package found for $text (required by: ${std.text.join(users, ", ")})")
+        let _ = s.graph.need(dep.name, parent)
+        s.graph.set(dep.name, argghh.graph.Info { source: .Missing, reason, version: "${dep.op}${dep.version}" })
+        return
+    }
+    let info = build_info(p, reason)
+    if s.rebuild.contains(p.name) {
+        info.have = s.local.version(p.name) ?? ""
+        if s.reason(p.name) < reason { info.reason = s.reason(p.name) }
+    }
+    let _ = s.graph.need(p.name, parent)
+    s.graph.set(p.name, info)
+    for given in p.provides { s.graph.provide_name(given, p.name) }
+    s.download(a, p)
+    s.needs(mut a, r, p)?
+}
+
+pub fn own_info(entry: argghh.pkgrepo.Entry, p: argghh.aur.Pkg, reason: argghh.graph.Reason) -> argghh.graph.Info {
+    argghh.graph.Info {
+        source: .PkgbuildRepo,
+        reason,
+        dir: entry.dir.clone(),
+        base: p.base.clone(),
+        repo: entry.repo.clone(),
+        version: p.version.clone(),
+    }
+}
+
+pub fn Resolver.add_own(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, entry: argghh.pkgrepo.Entry, p: argghh.aur.Pkg, info: argghh.graph.Info) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    s.add_built(p, info)
+    s.look_ahead(mut a, r, [p.clone()])?
+    s.needs(mut a, r, p)?
+}
+
+/// Adds AUR packages with their details, then everything they need.
+pub fn Resolver.add_aur(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, packages: Vec<(argghh.aur.Pkg, argghh.graph.Info)>) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    for x in packages {
+        s.add_built(x.0, x.1)
+        if x.1.source == .Aur { s.download(a, x.0) }
+    }
+    s.look_ahead(mut a, r, [x.0.clone() for x in packages])?
+    for x in packages { s.needs(mut a, r, x.0)? }
+}
+
+pub fn Resolver.add_sync(mut s: Resolver, r: argghh.db.Repos, p: argghh.db.Ref, move have: Option<str>, swap: bool) {
+    let name = r.text(p, argghh.db.NAME)
+    s.graph.add(name)
+    for given in r.list(p, argghh.db.PROVIDES) { s.graph.provide_name(given, name) }
+    let info = argghh.graph.Info {
+        source: .Sync,
+        reason: s.reason(name),
+        version: r.text(p, argghh.db.VERSION),
+        repo: r.names[p.repo].clone(),
+        upgrade: have.is_some(),
+        have: have ?? "",
+        swap,
+    }
+    s.graph.offer(name, info)
+}
+
+priv fn Resolver.is_current(s: Resolver, mut a: argghh.app.App, name: str, version: str) -> bool {
+    if !s.options.needed { return false }
+    let .Some(have) = s.local.version(name) else { return false }
+    if argghh.vercmp.compare(have, version) < 0 { return false }
+    let shown = a.out.cyan("$name-$have")
+    a.out.warn("$shown is up to date -- skipping")
+    true
+}
+
+/// Adds what a PKGBUILD repository has for `target`. False when it has nothing.
+priv fn Resolver.add_own_target(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, repo: str, target: str) -> bool needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let .Some(i) = s.own.get(argghh.dep.parse(target).name) else { return false }
+    let entry = s.own.entries[i].clone()
+    if repo != "" && repo != entry.repo { return false }
+    let selected = entry.select(target, a.conf.architectures)
+    for p in selected {
+        if s.is_current(mut a, p.name, p.version) { continue }
+        s.add_own(mut a, r, entry, p, own_info(entry, p, s.reason(p.name)))?
+    }
+    selected.len() > 0
+}
+
+pub fn Resolver.add_targets(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos, targets: Vec<str>) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let from_aur: Vec<str> = []
+    for t in argghh.search.valid_targets(mut a, targets) {
+        let parts = argghh.dep.split_repo(t)
+        let repo = parts.0.clone()
+        let dep = argghh.dep.parse(parts.1)
+        if repo == "aur" {
+            from_aur.push(dep.name.clone())
+            continue
+        }
+        if repo == "" && a.cfg.mode == .Aur {
+            if !s.add_own_target(mut a, r, "", parts.1)? { from_aur.push(dep.name.clone()) }
+            continue
+        }
+        if repo != "" && s.add_own_target(mut a, r, repo, parts.1)? { continue }
+        let only = if repo == "" { Option<u64>.None } else { r.named(repo) }
+        if repo != "" && !only.is_some() { fail argghh.app.stop("database not found: $repo") }
+        let plain = argghh.dep.Dep { name: dep.name.clone(), op: "", version: "" }
+        if s.sync_match(mut a, r, plain, only, true)? is .Some(p) {
+            s.add_sync(r, p, .None, false)
+            continue
+        }
+        let members = r.group(dep.name, only)
+        if members.len() > 0 {
+            s.graph.offer(dep.name, argghh.graph.Info {
+                source: .Sync,
+                reason: .Explicit,
+                repo: if members.all({ m => m.repo == members[0].repo }) { r.names[members[0].repo].clone() } else { "" },
+                is_group: true,
+            })
+            continue
+        }
+        if repo == "" && a.cfg.mode != .Repo {
+            if !s.add_own_target(mut a, r, "", parts.1)? { from_aur.push(dep.name.clone()) }
+            continue
+        }
+        a.out.error("No package found for $t")
+        fail argghh.app.stop("could not find all required packages")
+    }
+    s.learn(mut a, from_aur)?
+    let packages: Vec<(argghh.aur.Pkg, argghh.graph.Info)> = []
+    let absent: u64 = 0
+    for t in from_aur {
+        let .Some(p) = s.aur_match(mut a, t)? else {
+            a.out.error("No AUR package found for $t")
+            absent += 1
+            continue
+        }
+        if s.is_current(mut a, p.name, p.version) { continue }
+        packages.push((p.clone(), build_info(p, s.reason(p.name))))
+    }
+    s.add_aur(mut a, r, packages)?
+    if absent > 0 && absent == from_aur.len() { fail argghh.app.stop("could not find all required packages") }
+}
+
+/// Marks every installed AUR package for rebuilding when something it is built from changes.
+pub fn Resolver.rebuild_tree(mut s: Resolver, mut a: argghh.app.App, r: argghh.db.Repos) needs { std.sys.Host, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let names = argghh.db.foreign(s.local, r)
+    s.aur.learn(names, { _ => true }) catch { argghh.aur.Failed { reason } => fail unreachable(reason) }
+    for n in names { if s.aur.known.lookup(n).is_some() { let _ = s.rebuild.insert(n.clone()) } }
+}
+
+/// Fails with every dependency that nothing provides.
+pub fn Resolver.layers(s: Resolver) -> Vec<Vec<argghh.graph.Named>> fails { argghh.app.Stop } {
+    let layers = s.graph.layers()
+    let absent: Vec<str> = []
+    for layer in layers {
+        for n in layer {
+            if n.info.source == .Missing { absent.push("could not find all required packages: ${n.name} ${n.info.version}") }
+        }
+    }
+    if absent.len() > 0 { fail argghh.app.stop(std.text.join(absent, "\n")) }
+    layers
+}

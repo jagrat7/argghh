@@ -1,0 +1,60 @@
+/// What argh removes on its own account: leftovers, and what a build brought along.
+namespace argghh.removal
+
+/// Some installed packages, whose dependencies are all met, with names that more than one package can stand for.
+priv fn draw_system(mut random: std.Tape) -> Vec<argghh.db.Installed> {
+    let all: Vec<argghh.db.Installed> = []
+    for i in 0..random.pick(8) + 1 {
+        let provides: Vec<str> = if random.bool() { ["${["virtual0", "virtual1", "p0", "p1"][random.pick(4)]}=${random.pick(3)}"] } else { [] }
+        all.push(argghh.db.Installed { name: "p$i", version: "${random.pick(3)}-1", explicit: random.pick(3) == 0, provides: move provides })
+    }
+    for i in 0..all.len() {
+        for _ in 0..random.pick(3) {
+            let of = all[random.pick(all.len())].clone()
+            let name = if of.provides.len() > 0 && random.bool() { argghh.dep.parse(of.provides[0]).name.clone() } else { of.name.clone() }
+            let text = "$name${["", ">=1", "=2", "<2"][random.pick(4)]}"
+            if !all.any({ p => meets(p, text) }) { continue }
+            if random.pick(4) == 0 { all[i].opt_depends.push("$text: for fun") } else { all[i].depends.push(text) }
+        }
+    }
+    all
+}
+
+priv fn meets(p: argghh.db.Installed, text: str) -> bool {
+    let d = argghh.dep.parse(text)
+    d.names(p.name, p.version) || p.provides.any({ given => d.provided_by(given) })
+}
+
+/// Whether everything that `rest` needs is still in `rest`.
+priv fn works(rest: Vec<argghh.db.Installed>) -> bool { rest.all({ p => p.depends.all({ text => rest.any({ q => meets(q, text) }) }) }) }
+
+test "removing leftovers breaks nothing, and leaves no leftovers" (seed: u64, mut random: std.Tape) {
+    let all = draw_system(mut random)
+    assert works(all)
+    for strict in [false, true] {
+        let gone = argghh.extras.hanging(all, strict)
+        let rest = all.filter({ p => !gone.contains(p.name) })
+        assert !all.any({ p => p.explicit && gone.contains(p.name) }) && works(rest)
+        assert argghh.extras.hanging(rest, strict) == []
+        if !strict {
+            for p in rest { for o in p.opt_depends { for q in all { if meets(q, o.split(":")[0]) && !rest.any({ x => meets(x, o.split(":")[0]) }) { std.r#test.fail_msg("${p.name} lost its optional ${q.name}") } } } }
+        }
+    }
+}
+
+test "cleaning up after a build takes only what the build brought, and breaks nothing" (seed: u64, mut random: std.Tape) {
+    let now = draw_system(mut random)
+    // Some of it was there before. The build asked for the rest.
+    let before: Vec<str> = [p.name.clone() for p in now if random.bool()]
+    let tools: Vec<str> = [p.name.clone() for p in now if !before.contains(p.name) && !p.explicit && random.bool()]
+    // Nobody but the build uses its tools.
+    let unused = tools.clone()
+    for _round in 0..now.len() {
+        let kept = now.filter({ p => !unused.contains(p.name) })
+        unused.retain({ t => !kept.any({ p => p.depends.any({ text => now.any({ q => q.name == t && meets(q, text) }) }) }) })
+    }
+    let gone = argghh.install.only_for(unused, before, now)
+    for name in gone { assert !before.contains(name) && now.any({ p => p.name == name && !p.explicit }) }
+    for t in unused { assert gone.contains(t) }
+    assert works(now.filter({ p => !gone.contains(p.name) }))
+}

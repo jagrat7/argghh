@@ -1,0 +1,34 @@
+namespace argghh.approve
+
+priv fn stamp(n: i64) -> Option<argghh.db.Stamp> { .Some(argghh.db.Stamp { size: 1, modified: n, changed: n, inode: 1 }) }
+
+test "an approval covers what was on the screen and nothing else" (seed: u64, mut random: std.Tape) {
+    let names = ["a", "b", "c"]
+    let shown: Vec<str> = []
+    let needed: Vec<(str, str)> = []
+    for n in names { if random.bool() { shown.push(n.clone()) } }
+    for n in names { if random.bool() { needed.push(("new", n.clone())) } }
+    let asks = random.bool()
+    let p = agreed(asks, shown, [stamp(1), .None], ["a-1", "b-1"])
+    defer finish(move p)
+    let all_shown = !needed.any({ x => !shown.contains(x.1) })
+    assert p.covers_built(needed) == all_shown
+    assert p.may_replace(needed) == (all_shown && needed.len() > 0)
+    assert p.covers_repos([stamp(1), .None]) == !asks
+    assert p.covers_again(Preview { all: ["b-1"] }, true) == !asks && !p.covers_again(Preview { all: ["b-1"], asks: true }, true)
+    assert !p.covers_again(Preview {}, true) && p.covers_again(Preview {}, false) == !asks && !p.covers_again(Preview { all: ["b-2"] }, true) && !p.covers_again(Preview { all: ["a-1", "c-1"] }, false)
+    assert !p.covers_repos([stamp(2), .None]) && !p.covers_repos([stamp(1), stamp(1)]) && !p.covers_repos([])
+}
+
+test "without a plan on the screen only a flag of the user's keeps pacman quiet, and never about removals" (seed: u64, mut random: std.Tape) {
+    let cfg = argghh.config.Config.defaults()
+    let is_upgrade = random.bool()
+    cfg.noconfirm = random.bool()
+    if random.bool() { cfg.set("review", "menus") }
+    if random.bool() { cfg.set("doubleconfirm", "false") }
+    let p = without_plan(cfg, argghh.args.parse([if is_upgrade { "-Su" } else { "-S" }])?)
+    defer finish(move p)
+    // In yay, `doubleconfirm = false` says that its menus were enough for an upgrade.
+    let is_quiet = cfg.noconfirm || (is_upgrade && cfg.text("review") == "menus" && !cfg.on("doubleconfirm"))
+    assert p.covers_repos([stamp(1)]) == is_quiet && p.covers_built([("new", "old")]) == is_quiet && !p.may_replace([("new", "old")])
+}

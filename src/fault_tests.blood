@@ -1,0 +1,65 @@
+/// A crash, a power cut or a full disk at any point of a write leaves the old file or the new one, and the next run works.
+namespace argghh.faults
+
+priv const PATH: str = "/cache/vcs.json"
+
+priv fn tracked(names: Vec<str>) -> argghh.vcs.Store {
+    let origin = argghh.vcs.Origin { url: "host/x", protocols: ["https"], branch: "HEAD", sha: "abc" }
+    argghh.vcs.Store { path: PATH, packages: [argghh.vcs.Tracked { name: n.clone(), origins: [origin.clone()] } for n in names] }
+}
+
+priv fn names() -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } { [t.name.clone() for t in (argghh.vcs.load(PATH) catch { argghh.app.Stop { .. } => tracked(["unreadable"]) }).packages] }
+
+priv layer SavedCommits: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Stdio } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/cache")?
+        tracked(["old", "gone"]).save()
+        std.sys.Fs.write_durable("/config.json", argghh.config.Config.defaults().to_json(), .Ordered)?
+    }
+    fn run() fails { std.sys.IoError } {
+        let s = tracked(["old", "gone"])
+        s.forget(["gone"])
+        // A failed save is only a message, so look whether it happened.
+        if names().contains("gone") { fail std.sys.io(.Invalid, PATH) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let left = names()
+        left == ["old", "gone"] || left == ["old"]
+    }
+}
+
+test "a cut while saving commits loses nothing" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, SavedCommits } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline() && sweep.passed() && sweep.edges() >= 4
+}
+
+test "a damaged commit file is put aside, and the next run works" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cache")?
+        tracked(["a", "b"]).save()
+        std.sys.Fs.write_atomic(PATH, argghh.fuzz.damaged_text(mut random, std.sys.Fs.read_text(PATH)?, "\" { } [ ] null 1 \u{0} :"))?
+        let was = std.sys.Fs.read_text(PATH)?
+        let kept = argghh.vcs.load(PATH)?
+        // Either it could be read, or it is still there for the user under another name.
+        assert std.sys.Fs.exists(PATH)? || (kept.packages.len() == 0 && std.sys.Fs.read_text("$PATH.damaged")? == was)
+        kept.save()
+        assert [t.name.clone() for t in argghh.vcs.load(PATH)?.packages] == [t.name.clone() for t in kept.packages]
+    }
+}
+
+test "runs that forget packages at the same time lose nobody else's" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let left: Vec<str> = ["a", "b", "c", "d"]
+        tracked(left).save()
+        let runs = [argghh.vcs.load(PATH)? for _i in 0..3]
+        for i in 0..3 {
+            let gone = ["a", "b", "c", "d", "nobody"][random.pick(5)].clone()
+            runs[i].forget([gone.clone()])
+            left.retain({ x => x != gone })
+        }
+        assert names() == left
+    }
+}

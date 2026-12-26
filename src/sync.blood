@@ -1,0 +1,204 @@
+/// `-S`, `-Y` and `-B`: from targets to an install.
+namespace argghh.sync
+
+priv fn resolver(mut a: argghh.app.App, l: argghh.db.Local, move aur: argghh.aur.Lookup, refresh: bool, no_deps: bool) -> argghh.resolve.Resolver needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    argghh.resolve.Resolver {
+        aur: move aur,
+        files: argghh.incoming.for_app(a),
+        installed: l.all(),
+        local: l.clone(),
+        own: argghh.pkgrepo.load(mut a, refresh)?,
+        options: argghh.resolve.Options {
+            noconfirm: a.cfg.noconfirm,
+            no_deps,
+            no_check: a.cfg.text("mflags").contains("--nocheck"),
+            needed: a.args.has("needed"),
+        },
+    }
+}
+
+/// The names an upgrade will ask the AUR about, going by the databases as they are now. None when that can't be known yet.
+priv fn foreign_now(a: argghh.app.App) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if !a.conf.repos.all({ r => std.sys.Fs.exists("${a.conf.db_path}sync/${r.name}.db") ?? false }) { return [] }
+    let l = a.open_local() catch { argghh.app.Stop { .. } => return [] }
+    let r = a.open_repos()
+    let names = argghh.db.foreign(l, r)
+    argghh.db.close(move r)
+    names
+}
+
+/// Refreshes the databases for an upgrade and asks the AUR about installed packages meanwhile. What it says is only
+/// compared later, with the new databases, and packages that turn out to be foreign after all are asked about then.
+priv fn refresh_and_ask(mut a: argghh.app.App) -> argghh.aur.Lookup needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let client = a.client()
+    let view = a.clone()
+    let unwanted = std.sync.Atomic.new(false)
+    let lookup = argghh.aur.Lookup { client: client.clone() }
+    let refreshed: Result<(), argghh.app.Stop> = .Ok(())
+    scope {
+        let asked = fork { argghh.aur.learn_apart(client, foreign_now(view), unwanted) }
+        refreshed = try refresh_databases(mut a)
+        if refreshed.is_err() { unwanted.store(true, .Relaxed) }
+        let (learned, _) = asked.join_ok()
+        lookup = move learned
+    }
+    refreshed?
+    if lookup.session.library == 0 { client.lookup() } else { move lookup }
+}
+
+priv fn refresh_databases(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let args = a.args.clone()
+    if a.cfg.on("combinedupgrade") { args.remove("u sysupgrade") }
+    args.remove("s search i info l list")
+    args.targets = []
+    if a.pacman(args, a.cfg.noconfirm) != 0 { fail argghh.app.stop("error refreshing databases") }
+}
+
+pub fn install(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let refresh = a.args.has("y refresh") && a.cfg.mode.has_repo()
+    // Packages of the user's own repositories are nobody else's business, and which those are isn't known yet.
+    let asks = refresh && a.args.has("u sysupgrade") && a.cfg.mode.has_aur() && a.sources.len() == 0
+    if refresh && !asks { refresh_databases(mut a)? }
+    let lookup = if asks { refresh_and_ask(mut a)? } else { a.client().lookup() }
+    install_with(mut a, move lookup)?
+}
+
+priv fn install_with(mut a: argghh.app.App, move lookup: argghh.aur.Lookup) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let refresh = a.args.has("y refresh")
+    if a.args.has("d nodeps") { a.cfg.set("mflags", "${a.cfg.text("mflags")} -d") }
+    let databases = argghh.approve.databases(a)
+    let r = a.open_repos_checked()?
+    defer argghh.db.close(move r)
+    let l = a.open_local()?
+    let s = resolver(mut a, l, move lookup, refresh, a.args.has("d nodeps"))?
+    if a.cfg.text("rebuild") == "tree" { s.rebuild_tree(mut a, r)? }
+    s.add_targets(mut a, r, a.args.targets.clone())?
+    let excluded: Vec<str> = []
+    if a.args.has("u sysupgrade") {
+        let store = argghh.vcs.load(a.vcs_path())?
+        let p = argghh.upgrade.plan(mut a, r, l, s.own, mut store, mut s.aur, a.args.twice("u sysupgrade"), .All, true)?
+        s.add_aur(mut a, r, p.aur)?
+        for x in p.own { s.add_own(mut a, r, x.0, x.1, x.2)? }
+        for u in p.sync { s.add_sync(r, u.pkg, .Some(u.have.clone()), false) }
+        a.swaps = []
+        for x in p.swaps {
+            s.add_sync(r, x.pkg, .Some(x.have.clone()), true)
+            a.swaps.push((x.name.clone(), x.want.clone()))
+        }
+        p.warnings.print(mut a.out)
+        excluded = argghh.review.exclude(mut a, r, mut s.graph)?
+        a.swaps.retain({ x => s.graph.has(x.1) })
+    }
+    let foreign = argghh.db.foreign(l, r)
+    while argghh.install.run(mut a, r, l, s.installed, foreign, s.layers()?, excluded, databases, mut s.files, mut s.aur.session)? is .Some(choice) {
+        excluded.append_move(argghh.review.skip(r.names, mut s.graph, choice))
+        a.notes = []
+        a.swaps.retain({ x => s.graph.has(x.1) })
+        a.out.line("")
+        argghh.review.show(mut a, r.names, s.graph)
+    }
+}
+
+/// `argh <words>`: search, pick from a numbered list, install.
+pub fn pick(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let picked: Vec<str> = []
+    let lookup = argghh.aur.Lookup { client: a.client() }
+    {
+        let l = a.open_local()?
+        let (r, hits, session) = argghh.search.run(mut a, a.args.targets.clone())
+        defer argghh.db.close(move r)
+        lookup.session = move session
+        argghh.search.print(mut a, r, l, hits, .Menu)
+        if hits.len() == 0 { return }
+        a.out.info("Packages to install (eg: 1 2 3, 1-3 or ^4)")
+        let c = argghh.ranges.parse(a.out.ask("", false))
+        for n in 1..=hits.len() {
+            let at = if a.cfg.on("bottomup") { hits.len() - n } else { n - 1 }
+            if (c.is_positive() && c.includes(n)) || (!c.is_positive() && !c.excludes(n)) {
+                picked.push("${hits[at].source}/${hits[at].name}")
+            }
+        }
+    }
+    if picked.len() == 0 {
+        a.out.line(" there is nothing to do")
+        return
+    }
+    a.args.targets = move picked
+    if a.args.has("y refresh") && a.cfg.mode.has_repo() { refresh_databases(mut a)? }
+    if lookup.session.library == 0 { lookup = a.client().lookup() }
+    install_with(mut a, move lookup)?
+}
+
+priv fn ensure_srcinfo(mut a: argghh.app.App, dir: str) needs { std.sys.Host } fails { argghh.app.Stop } {
+    let pkgbuild = std.sys.Fs.exists(std.path.join(dir, "PKGBUILD")) ?? false
+    if !pkgbuild { fail argghh.app.stop("cannot find PKGBUILD and .SRCINFO in directory: $dir") }
+    let path = std.path.join(dir, ".SRCINFO")
+    if std.sys.Fs.exists(path) ?? false { return }
+    let made = argghh.app.capture(a.makepkg(dir, ["--printsrcinfo"]), dir)
+    if made.code != 0 { fail argghh.app.stop("unable to generate .SRCINFO: ${made.stderr.trim()}") }
+    if made.stdout == "" { fail argghh.app.stop("generated .SRCINFO is empty, check your PKGBUILD for errors") }
+    std.sys.write_text(path, made.stdout) catch { std.sys.IoError { .. } => fail argghh.app.stop("unable to write $path") }
+    a.hand_back([path])
+}
+
+/// Lets the user leave out some packages of a build that makes several.
+priv fn choose_outputs(mut a: argghh.app.App, packages: Vec<argghh.aur.Pkg>) -> Vec<argghh.aur.Pkg> needs { std.sys.Stdio } {
+    if packages.len() < 2 || a.asks_once() { return packages.clone() }
+    for i in 0..packages.len() {
+        let line = "${a.out.magenta("${i + 1} ")}${a.out.bold(packages[i].name)} ${a.out.cyan(packages[i].version)}"
+        a.out.line(line)
+        a.out.line("    ${packages[i].description}")
+    }
+    a.out.info("Packages to exclude (eg: \"1 2 3\", \"1-3\", \"^4\"):")
+    let c = argghh.ranges.parse(a.out.ask("", a.cfg.noconfirm))
+    let kept: Vec<argghh.aur.Pkg> = []
+    for i in 0..packages.len() {
+        if if c.is_positive() { !c.includes(i + 1) } else { c.excludes(i + 1) } { kept.push(packages[i].clone()) }
+    }
+    kept
+}
+
+/// `-B`: builds the PKGBUILDs in the given folders.
+pub fn build(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    if a.args.targets.len() == 0 { fail argghh.app.stop("no target directories specified") }
+    let databases = argghh.approve.databases(a)
+    let r = a.open_repos_checked()?
+    defer argghh.db.close(move r)
+    let l = a.open_local()?
+    let s = resolver(mut a, l, a.client().lookup(), false, a.args.twice("d nodeps"))?
+    let packages: Vec<(argghh.aur.Pkg, argghh.graph.Info)> = []
+    for target in a.args.targets.clone() {
+        let dir = std.sys.Fs.resolve(target) catch { std.sys.IoError { .. } => fail argghh.app.stop("$target does not exist") }
+        ensure_srcinfo(mut a, dir)?
+        for p in choose_outputs(mut a, argghh.srcinfo.read(dir)?.as_packages(a.conf.architectures)) {
+            let info = argghh.graph.Info { source: .Srcinfo, dir: dir.clone(), ..argghh.resolve.build_info(p, s.reason(p.name)) }
+            packages.push((p.clone(), info))
+        }
+    }
+    s.add_aur(mut a, r, packages)?
+    let _ = argghh.install.run(mut a, r, l, s.installed, argghh.db.foreign(l, r), s.layers()?, [], databases, mut s.files, mut s.aur.session)?
+}
+
+/// `-Y --gendb`: records the current commit of every installed `-git` package.
+pub fn record_commits(mut a: argghh.app.App) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.app.Stop } {
+    let r = a.open_repos()
+    defer argghh.db.close(move r)
+    let l = a.open_local()?
+    let lookup = a.client().lookup()
+    let found = lookup.client.info_over(mut lookup.session, argghh.db.foreign(l, r), { _ => true }) catch { argghh.aur.Failed { reason } => fail argghh.app.stop(reason) }
+    let bases: Vec<str> = []
+    for p in found { if !bases.contains(p.base) { bases.push(p.base.clone()) } }
+    let files = argghh.incoming.for_app(a)
+    let _ = argghh.install.download(mut a, bases, mut files, mut lookup.session)?
+    let store = argghh.vcs.load(a.vcs_path())?
+    for base in bases {
+        let info = argghh.srcinfo.read(std.path.join(a.cfg.text("buildDir"), base)) catch {
+            argghh.app.Stop { message, .. } => {
+                a.out.warn("failed to parse $base -- skipping: $message")
+                continue
+            }
+        }
+        for p in info.packages { store.update(mut a, p.name, info.list("source")) }
+    }
+    a.out.operation("GenDB finished. No packages were installed")
+}

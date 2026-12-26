@@ -1,0 +1,242 @@
+/// The one question before an install: everything that will happen on a single screen, then `Go?`.
+namespace argghh.approve
+
+/// Build file changes longer than this are summed up, and shown in full on request.
+const SHORT: u64 = 60
+
+/// `pacman --ask` bit that answers yes to replacing a conflicting package.
+pub const REPLACE_CONFLICTS: str = "4"
+
+/// What pacman would do for the repository packages, worked out without root.
+pub struct Preview {
+    /// Everything pacman would install, as `name-version`, and what of that the screen doesn't list yet.
+    all: Vec<str> = []
+    extra: Vec<str> = []
+    download: u64 = 0
+    asks: bool = false
+}
+
+/// What the screen needs to know beyond the package list.
+pub struct Facts {
+    shared: Vec<argghh.menu.Build> = []
+    preview: Preview = Preview {}
+    make_deps: Vec<str> = []
+    replaces: Vec<(str, str)> = []
+    from_repos: Vec<argghh.menu.Build> = []
+    keys: Vec<(str, str)> = []
+    unsupported: Vec<str> = []
+    can_skip: bool = false
+    databases: Vec<Option<argghh.db.Stamp>> = []
+    known: Vec<str> = []
+    debug: Vec<str> = []
+}
+
+/// Whether two packages can't be installed together, judged from one side's `conflicts`.
+priv fn rejects(conflicts: Vec<str>, name: str, version: str, provides: Vec<str>) -> bool {
+    for text in conflicts {
+        let dep = argghh.dep.parse(text)
+        if dep.names(name, version) || provides.any({ given => dep.provided_by(given) }) { return true }
+    }
+    false
+}
+
+/// Installed packages that have to go before `new` can be installed.
+pub fn clashes(new: argghh.aur.Pkg, installed: Vec<argghh.db.Installed>, coming: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for old in installed {
+        if old.name == new.name || coming.contains(old.name) { continue }
+        if rejects(new.conflicts, old.name, old.version, old.provides) || rejects(old.conflicts, new.name, new.version, new.provides) {
+            out.push(old.name.clone())
+        }
+    }
+    out
+}
+
+/// Installed packages that `new` says it replaces.
+pub fn replaced_by(new: argghh.aur.Pkg, installed: Vec<argghh.db.Installed>) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in new.replaces {
+        let dep = argghh.dep.parse(text)
+        for old in installed { if old.name != new.name && dep.names(old.name, old.version) { out.push(old.name.clone()) } }
+    }
+    out
+}
+
+/// Asks pacman what it would install.
+pub fn ask_pacman(a: argghh.app.App, targets: Vec<str>, upgrade: bool, excluded: Vec<str>) -> argghh.app.Captured needs { std.sys.Process } {
+    let args = a.args.clone()
+    args.remove("y refresh i install w downloadonly q quiet c clean asdeps asexplicit u sysupgrade gendb")
+    args.op = "S"
+    let options: Vec<(str, str)> = [("p", "")]
+    if upgrade { options.push(("u", "")) }
+    if excluded.len() > 0 { options.push(("ignore", std.text.join(excluded, ","))) }
+    let problem = false
+    for o in options { args.add(o.0, o.1) catch { argghh.args.Failure { .. } => problem = true } }
+    args.targets = targets.clone()
+    let argv: Vec<str> = ["env", "LC_ALL=C"]
+    argv.append_move(a.pacman_argv(args, true))
+    let at = argv.find_index({ w => w == "--config" }) ?? argv.len()
+    let whole: Vec<str> = [argv[i].clone() for i in 0..at]
+    whole.append_move(["--print-format", "%r/%n %v %s"])
+    for i in at..argv.len() { whole.push(argv[i].clone()) }
+    let shown = argghh.app.capture(whole, "")
+    if problem { shown.code = 1 }
+    shown
+}
+
+/// Reads pacman's answer. `asks` is set when it would need a decision that isn't on the screen.
+pub fn preview(a: argghh.app.App, r: argghh.db.Repos, installed: Vec<argghh.db.Installed>, shown: argghh.app.Captured, upgrade: bool, known: Vec<str>) -> Preview {
+    let p = Preview { asks: shown.code != 0 }
+    let names: Vec<str> = []
+    let coming: Vec<argghh.aur.Pkg> = []
+    for line in "${shown.stdout}\n${shown.stderr}".lines() {
+        if line.contains("[Y/n]") || line.contains("[y/N]") || line.contains("Enter a") { p.asks = true }
+        let f = line.split(" ")
+        let size: Option<u64> = if f.len() == 3 { try std.num.parse_u64(f[2]) } else { .None }
+        if size is .Some(n) && f[0].contains("/") {
+            let id = argghh.dep.split_repo(f[0])
+            p.download += n
+            names.push(id.1.clone())
+            p.all.push("${id.1}-${f[1]}")
+            if !known.contains("${id.1}-${f[1]}") { p.extra.push("${id.1}-${f[1]}") }
+            if r.named(id.0) is .Some(repo) {
+                if r.find_in(repo, id.1) is .Some(x) {
+                    coming.push(argghh.aur.Pkg {
+                        name: id.1.clone(),
+                        version: f[1].clone(),
+                        conflicts: r.list(x, argghh.db.CONFLICTS),
+                        provides: r.list(x, argghh.db.PROVIDES),
+                        replaces: r.list(x, argghh.db.REPLACES),
+                    })
+                }
+            }
+        }
+    }
+    for new in coming {
+        let gone = clashes(new, installed, names)
+        if upgrade { gone.append_move(replaced_by(new, installed)) }
+        for old in gone { if !a.swaps.any({ x => x.0 == old && x.1 == new.name }) { p.asks = true } }
+    }
+    p
+}
+
+struct Change {
+    base: str
+    is_new: bool
+    text: str
+    lines: u64
+}
+
+priv fn read_changes(a: argghh.app.App, builds: Vec<argghh.menu.Build>) -> Vec<Change> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { argghh.app.Stop } {
+    let out: Vec<Change> = []
+    let answers = std.tasks.par_map_dynamic(builds, 1, { b => try argghh.menu.changes(a, b) })
+    for i in 0..builds.len() {
+        let b = builds[i].clone()
+        let found = match answers[i] {
+            .Ok(x) => x,
+            .Err(e) => fail argghh.app.stop(e.message),
+        }
+        if found.1 != "" { out.push(Change { base: b.base.clone(), is_new: found.0, text: found.1.clone(), lines: found.1.lines().len() }) }
+    }
+    out
+}
+
+priv fn print_facts(mut a: argghh.app.App, f: Facts) {
+    if f.preview.extra.len() > 0 {
+        let head = a.out.bold("Also from the repositories (${f.preview.extra.len()}):")
+        a.out.line("$head ${std.text.join(f.preview.extra, ", ")}")
+    }
+    if f.preview.download > 0 {
+        let head = a.out.bold("Repository download:")
+        a.out.line("$head ${argghh.term.human(f.preview.download)}")
+    }
+    if f.make_deps.len() > 0 {
+        let head = a.out.bold("Only needed to build, removed afterwards:")
+        a.out.line("$head ${std.text.join(f.make_deps, ", ")}")
+    }
+    if f.debug.len() > 0 {
+        let head = a.out.bold("Installed too, if the build makes them:")
+        a.out.line("$head ${std.text.join(f.debug, ", ")}")
+    }
+    for n in a.notes.clone() { a.out.line(n) }
+    for x in a.swaps.clone() { a.out.warn("${x.0} will be removed. The repositories replace it with ${x.1}.") }
+    for x in f.replaces { a.out.warn("${x.1} will be removed. It conflicts with ${x.0}.") }
+    for k in f.keys { a.out.warn("PGP key ${k.0} will be imported for ${k.1}.") }
+    for base in f.unsupported { a.out.warn("$base does not say it supports your architecture.") }
+    if f.preview.asks { a.out.warn("pacman needs a decision from you about the repository packages, and will ask.") }
+}
+
+/// Shows the plan and asks once. Answers nothing when the user wants to leave packages out, which `skipped` then names. Reading the build files again is the only thing that repeats the question.
+pub fn ask(mut a: argghh.app.App, f: Facts, mut skipped: Option<argghh.ranges.Choice>) -> Option<Approval> needs { std.sys.Host, std.tasks.Tasks } fails { argghh.app.Stop } {
+    print_facts(mut a, f)
+    let changes = if a.cfg.on("diffmenu") { read_changes(a, f.shared)? } else { [] }
+    for b in f.from_repos {
+        let text = argghh.menu.whole(a, b)?
+        changes.push(Change { base: b.base.clone(), is_new: true, text: "$text\n", lines: text.lines().len() })
+    }
+    let hidden = false
+    for c in changes {
+        let kind = if c.is_new { "not approved before" } else { "changed since you last approved it" }
+        a.out.operation("Build files of ${c.base}: $kind")
+        if c.lines <= SHORT {
+            a.out.text(c.text)
+        } else {
+            hidden = true
+            a.out.warn("${c.lines} lines, not shown here. Answer d to read them.")
+        }
+    }
+    if a.cfg.noconfirm { return .Some(without_plan(a.cfg, a.args)) }
+    let risky = f.unsupported.len() > 0 || f.replaces.len() > 0 || a.swaps.len() > 0
+    let choices = "${if risky { "[y/N" } else { "[Y/n" }}${if hidden { "/d" } else { "" }}]"
+    let hint = if f.can_skip { ", or numbers to skip" } else { "" }
+    loop {
+        let prompt = a.out.operation_text("${a.out.bold("Go? $choices$hint")} ")
+        a.out.text(prompt)
+        a.out.flush()
+        if a.out.broken { fail argghh.app.stop("the plan could not be shown, so nothing was installed") }
+        let .Some(line) = argghh.term.read_line() else { fail argghh.app.stop("no answer, so nothing was installed") }
+        let reply = std.text.lower(line.trim())
+        if reply == "y" || reply == "yes" || (reply == "" && !risky) {
+            for b in f.shared { argghh.menu.mark_seen(a, b)? }
+            let planned = f.known.clone()
+            planned.append_cloned(f.preview.extra)
+            return .Some(agreed(f.preview.asks, [x.1.clone() for x in f.replaces], f.databases, planned))
+        }
+        if reply == "" || reply == "n" || reply == "no" { fail argghh.app.stop("nothing was installed") }
+        if reply == "d" && hidden {
+            let all = ""
+            for c in changes { if c.lines > SHORT { all.push("${a.out.operation_text(c.base)}\n${c.text}\n") } }
+            argghh.menu.page(mut a, all)
+            continue
+        }
+        let choice = argghh.ranges.parse(reply)
+        if f.can_skip && (choice.selects_numbers() || !choice.is_positive()) {
+            skipped = .Some(choice)
+            return .None
+        }
+        a.out.warn("Answer y or n${if hidden { ", d to read the build files" } else { "" }}$hint.")
+    }
+}
+
+/// What a finished package archive says about itself, which can differ from its `.SRCINFO`.
+pub fn read_archive(path: str) -> argghh.aur.Pkg needs { std.sys.Process } fails { argghh.app.Stop } {
+    let info = argghh.app.capture(["bsdtar", "-xOqf", path.clone(), ".PKGINFO"], "")
+    if info.code != 0 { fail argghh.app.stop("$path could not be read: ${info.stderr.trim()}") }
+    parse_pkginfo(info.stdout)
+}
+
+pub fn parse_pkginfo(text: str) -> argghh.aur.Pkg {
+    let p = argghh.aur.Pkg {}
+    for line in text.lines() {
+        let at = line.find(" = ") catch { NotFound { .. } => continue }
+        let value = line[at + 3..].clone()
+        match line[..at].clone() {
+            "pkgname" => p.name = value,
+            "pkgver" => p.version = value,
+            "conflict" => p.conflicts.push(value),
+            "provides" => p.provides.push(value),
+            _ => {},
+        }
+    }
+    p
+}

@@ -1,0 +1,366 @@
+/// Whole installs on a machine that exists only in memory. A small pacman, written apart from the program, notes every
+/// transaction that runs without a question and changes something that was not on the screen when the user agreed.
+/// Meanwhile somebody else uses the machine too: they install and remove packages, publish versions and edit build files.
+namespace argghh.simulation
+
+/// What a repository, the user's PKGBUILD folder or the system has of one package.
+struct Pack {
+    place: str
+    name: str
+    version: str
+    replaces: Vec<str> = []
+    conflicts: Vec<str> = []
+}
+
+priv const NAMES: [str; 8] = ["amber", "birch", "cedar", "dogwood", "elm", "fir", "ginkgo", "hazel"]
+
+priv fn tell(p: Pack) -> str { "${p.place}|${p.name}|${p.version}|${std.text.join(p.replaces, ",")}|${std.text.join(p.conflicts, ",")}\n" }
+
+priv fn some(text: str) -> Vec<str> { if text == "" { [] } else { text.split(",") } }
+
+/// The packages a file of this machine lists.
+priv fn known(path: str) -> Vec<Pack> needs { std.sys.Fs } {
+    let out: Vec<Pack> = []
+    for line in (std.sys.Fs.read_text(path) catch { _ => "" }).lines() {
+        let f = line.split("|")
+        out.push(Pack { place: f[0].clone(), name: f[1].clone(), version: f[2].clone(), replaces: some(f[3]), conflicts: some(f[4]) })
+    }
+    out
+}
+
+priv fn add(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read_text(path) catch { _ => "" }
+    std.sys.Fs.write_atomic(path, "$before$text")?
+}
+
+priv fn describe(p: Pack) -> str {
+    "%NAME%\n${p.name}\n\n%VERSION%\n${p.version}\n\n%REPLACES%\n${std.text.join(p.replaces, "\n")}\n\n%CONFLICTS%\n${std.text.join(p.conflicts, "\n")}\n\n"
+}
+
+priv fn set_installed(all: Vec<Pack>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    if std.sys.Fs.exists("/db/local")? { std.sys.Fs.remove_tree("/db/local")? }
+    std.sys.Fs.make_dir_all("/db/local")?
+    for p in all {
+        text.push(tell(p))
+        std.sys.Fs.make_dir_all("/db/local/${p.name}-${p.version}")?
+        std.sys.Fs.write_atomic("/db/local/${p.name}-${p.version}/desc", describe(p))?
+    }
+    std.sys.Fs.write_atomic("/installed", text)?
+}
+
+/// Writes what the repositories have, for this pacman and as databases for the program.
+priv fn publish(all: Vec<Pack>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db/sync")?
+    for repo in ["first", "second"] {
+        let tar = std.bytes.Bytes.new()
+        for p in all { if p.place == repo { argghh.db.put(mut tar, '0', "${p.name}-${p.version}/desc", describe(p)) } }
+        tar.resize(tar.len() + 1024, 0)
+        let ustar: [u8] = "ustar"
+        for i in 0..5 { tar.set(257 + i, ustar[i]) }
+        std.sys.Fs.write_atomic("/db/sync/$repo.db", tar)?
+    }
+    std.sys.Fs.write_atomic("/repos", std.text.join([tell(p) for p in all], ""))?
+}
+
+/// What somebody else does right after the program ran its `n`th command, if anything.
+priv fn meddle(n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in (std.sys.Fs.read_text("/meddle") catch { _ => "" }).lines() {
+        let f = line.split("|")
+        if f[0] != "$n" { continue }
+        let name = f[2].clone()
+        let other: Vec<str> = if f[3] == name { [] } else { [f[3].clone()] }
+        match f[1].clone() {
+            "install" => {
+                let all = known("/installed")
+                if all.any({ p => p.name == name }) { continue }
+                all.push(Pack { place: "local", name, version: "1-1", conflicts: other })
+                set_installed(all)?
+            },
+            "remove" => set_installed(known("/installed").filter({ p => p.name != name }))?,
+            "publish" => {
+                let all = known("/repos").filter({ p => p.name != name })
+                all.push(Pack { place: "first", name, version: "3-1", replaces: other })
+                publish(all)?
+            },
+            _ => for own in ["ginkgo", "hazel"] { add("/mine/$own/PKGBUILD", "# edited after command $n\n")? },
+        }
+    }
+}
+
+struct Change {
+    gone: Vec<str> = []
+    new: Vec<Pack> = []
+}
+
+priv fn takes(mut c: Change, p: Pack) { if !c.new.any({ x => x.name == p.name }) { c.new.push(p.clone()) } }
+
+/// pacman's rules for `-Su`: the first repository that replaces a package or still has it decides. A package that comes
+/// from one repository already can't replace anything on behalf of another.
+priv fn upgrade(repos: Vec<Pack>, installed: Vec<Pack>, ignored: Vec<str>) -> Change {
+    let c = Change {}
+    for old in installed {
+        if ignored.contains(old.name) { continue }
+        for repo in ["first", "second"] {
+            let heirs: Vec<Pack> = []
+            for p in repos { if p.place == repo && p.replaces.contains(old.name) && !ignored.contains(p.name) && !c.new.any({ x => x.name == p.name && x.place != p.place }) { heirs.push(p.clone()) } }
+            if heirs.len() > 0 {
+                c.gone.push(old.name.clone())
+                for p in heirs { takes(mut c, p) }
+                break
+            }
+            let same = repos.find_index({ p => p.place == repo && p.name == old.name })
+            if same is .Some(i) {
+                if argghh.vercmp.compare(repos[i].version, old.version) > 0 { takes(mut c, repos[i]) }
+                break
+            }
+        }
+    }
+    c
+}
+
+/// Installed packages that can't stay next to what comes in.
+priv fn pushed_out(c: Change, installed: Vec<Pack>) -> Vec<str> {
+    let out: Vec<str> = []
+    for old in installed {
+        if c.gone.contains(old.name) || c.new.any({ x => x.name == old.name }) { continue }
+        if c.new.any({ x => x.conflicts.contains(old.name) || old.conflicts.contains(x.name) }) { out.push(old.name.clone()) }
+    }
+    out
+}
+
+priv fn answer(code: u8, stdout: str) -> std.sys.Output { std.sys.Output { status: .Code(code), stdout: stdout.clone(), stderr: "" } }
+
+/// The part of the screen the last answer was about. A new list starts when packages were skipped.
+priv fn last_plan(screen: str) -> str {
+    let end = screen.rfind("Go? ") catch { NotFound { .. } => return "" }
+    let shown = screen[..end].clone()
+    let lists = shown.split(" to upgrade/install.")
+    lists[lists.len() - 1].clone()
+}
+
+priv fn transact(argv: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    let cut = argv.find_index({ w => w == "--" }) ?? argv.len()
+    let targets: Vec<str> = [argv[i].clone() for i in cut + 1..argv.len()]
+    let flags: Vec<str> = [argv[i].clone() for i in 0..cut]
+    let ignored: Vec<str> = []
+    for i in 0..flags.len() { if flags[i] == "--ignore" { ignored.push(flags[i + 1].clone()) } }
+    if flags.contains("-D") || flags.contains("-T") { return answer(0, "") }
+    let installed = known("/installed")
+    let c = Change {}
+    if flags.contains("-R") {
+        c.gone = targets.clone()
+    } else if flags.contains("-U") {
+        for t in targets {
+            let name = std.path.parent(t) ?? ""
+            for p in known("$name/really") { takes(mut c, p) }
+        }
+    } else {
+        let repos = known("/repos")
+        if flags.contains("-u") { c = upgrade(repos, installed, ignored) }
+        for t in targets {
+            let part = argghh.dep.split_repo(t)
+            for p in repos { if p.place == part.0 && p.name == part.1 { takes(mut c, p) } }
+        }
+        // This pacman can decide that something else is needed too, which the databases don't say.
+        let companion = std.sys.Fs.read_text("/companion") catch { _ => "" }
+        if c.new.any({ p => p.name == companion }) { takes(mut c, Pack { place: "first", name: "moss", version: "1-1" }) }
+    }
+    let out = pushed_out(c, installed)
+    if flags.contains("-p") {
+        if out.len() > 0 { return answer(1, ":: x and y are in conflict. Remove y? [y/N]\n") }
+        let lines = ""
+        for p in c.new { lines.push("${p.place}/${p.name} ${p.version} 1024\n") }
+        return answer(0, lines)
+    }
+    let asks = !flags.contains("--noconfirm")
+    if !asks && out.len() > 0 && !flags.contains("--ask") { return answer(1, "") }
+    c.gone.append_cloned(out)
+    let plan = last_plan(std.sys.Stdio.Capture.stdout_text() catch { _ => "" })
+    if !asks {
+        for name in c.gone { if !plan.contains("$name will be removed") { add("/surprises", "$name removed by ${std.text.join(argv, " ")}\n")? } }
+        for p in c.new { if !plan.contains("${p.name}-${p.version}") { add("/surprises", "${p.name}-${p.version} installed by ${std.text.join(argv, " ")}\n")? } }
+    }
+    add("/done", if asks { "asked\n" } else { "silent\n" })?
+    let after: Vec<Pack> = []
+    for old in installed { if !c.gone.contains(old.name) && !c.new.any({ x => x.name == old.name }) { after.push(old.clone()) } }
+    after.append_cloned(c.new)
+    set_installed(after)?
+    answer(0, "")
+}
+
+/// Runs a program, and then lets somebody else at the machine.
+priv fn run_and_meddle(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    let done = run_program(cmd)?
+    add("/calls", ".")?
+    meddle(std.sys.Fs.read("/calls")?.len())?
+    done
+}
+
+priv fn run_program(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    let argv: Vec<str> = [cmd.program.clone()]
+    argv.append_cloned(cmd.args)
+    if argv[0] == "systemd-run" { argv = argv.slice((argv.find_index({ w => w == "--" }) ?? 0) + 1, argv.len()) }
+    if argv[0] == "env" { argv = argv.slice(argv.find_index({ w => w == "pacman" || w == "git" }) ?? 0, argv.len()) }
+    if argv[0] == "sudo" { argv = argv.slice(if argv[1] == "-n" { 2 } else { 1 }, argv.len()) }
+    let name = std.path.normalize(cmd.cwd).split("/")
+    let archive = "${cmd.cwd}/${name[name.len() - 1]}-2-1-any.pkg.tar.zst"
+    match argv[0].clone() {
+        "pacman" => transact(argv)?,
+        "mkdir" => answer(0, ""),
+        "makepkg" => {
+            // makepkg runs what is in the PKGBUILD, whatever it is asked to do.
+            let plan = last_plan(std.sys.Stdio.Capture.stdout_text() catch { _ => "" })
+            for line in (std.sys.Fs.read_text("${cmd.cwd}/PKGBUILD") catch { _ => "" }).lines() { if !plan.contains(line) { add("/surprises", "PKGBUILD line '$line' ran\n")? } }
+            if argv.contains("--packagelist") { return answer(0, "$archive\n") }
+            if argv.contains("--noprepare") { std.sys.Fs.write_atomic(archive, "built")? }
+            answer(0, "")
+        },
+        "bsdtar" => {
+            let p = known("${std.path.parent(argv[2]) ?? ""}/really")[0].clone()
+            let text = "pkgname = ${p.name}\npkgver = ${p.version}\n"
+            for x in p.conflicts { text.push("conflict = $x\n") }
+            answer(0, text)
+        },
+        _ => answer(128, ""),
+    }
+}
+
+priv layer Machine: std.sys.Process needs { std.sys.Fs, std.sys.Stdio.CaptureControl } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { run_and_meddle(cmd)? }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn others(mut random: std.Tape, name: str, is_calm: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_calm && random.pick(4) == 0 {
+        let x = NAMES[random.pick(8)].clone()
+        if x != name { out.push(x) }
+    }
+    out
+}
+
+/// Draws a machine: what is installed, two repositories, and a folder of the user's own PKGBUILDs. On a calm one no
+/// package is in the way of another, and nobody else is there.
+priv fn build_machine(mut random: std.Tape, is_calm: bool) -> argghh.app.App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installed: Vec<Pack> = []
+    for name in NAMES { if random.pick(3) > 0 { installed.push(Pack { place: "local", name: name.clone(), version: "1-1", conflicts: others(mut random, name, is_calm) }) } }
+    set_installed(installed)?
+    let all: Vec<Pack> = []
+    for repo in ["first", "second"] {
+        for i in 0..6 {
+            if random.pick(3) == 0 { continue }
+            all.push(Pack { place: repo.clone(), name: NAMES[i].clone(), version: "${random.pick(2) + 1}-1", replaces: others(mut random, NAMES[i], is_calm), conflicts: others(mut random, NAMES[i], is_calm) })
+        }
+    }
+    publish(all)?
+    // The AUR can't be reached from here, and an upgrade stops when it would have to ask there about a package.
+    if is_calm || random.pick(4) > 0 { set_installed(installed.filter({ p => all.any({ q => q.name == p.name }) || p.name == "ginkgo" || p.name == "hazel" }))? }
+    if !is_calm {
+        let plans = ""
+        for _ in 0..random.pick(4) { plans.push("${random.pick(25) + 1}|${["install", "remove", "publish", "publish", "edit"][random.pick(5)]}|${NAMES[random.pick(8)]}|${NAMES[random.pick(8)]}\n") }
+        // Somebody installs what an upgrade is about to replace: nothing could be said about it before.
+        let heirs = all.filter({ p => p.replaces.len() > 0 })
+        if heirs.len() > 0 && random.bool() { plans.push("${random.pick(8) + 1}|install|${heirs[random.pick(heirs.len())].replaces[0]}|\n") }
+        std.sys.Fs.write_atomic("/meddle", plans)?
+        std.sys.Fs.write_atomic("/companion", NAMES[random.pick(8)])?
+    }
+    for i in 6..8 {
+        let p = Pack { place: "mine", name: NAMES[i].clone(), version: "2-1", conflicts: others(mut random, NAMES[i], is_calm) }
+        let dir = "/mine/${p.name}"
+        std.sys.Fs.make_dir_all(dir)?
+        let info = "pkgbase = ${p.name}\n\tpkgver = 2\n\tpkgrel = 1\n\tarch = any\n"
+        for x in p.conflicts { info.push("\tconflicts = $x\n") }
+        std.sys.Fs.write_atomic("$dir/.SRCINFO", "$info\npkgname = ${p.name}\n")?
+        std.sys.Fs.write_atomic("$dir/PKGBUILD", "# ${p.name}\n")?
+        p.conflicts.append_move(others(mut random, p.name, is_calm))
+        std.sys.Fs.write_atomic("$dir/really", tell(p))?
+    }
+    std.sys.Fs.make_dir_all("/cache")?
+    let cfg = argghh.config.Config.defaults()
+    cfg.set("buildDir", "/cache")
+    cfg.set("pgpfetch", "false")
+    // Nothing listens there, so the network always fails.
+    cfg.set("aurrpcurl", "http://127.0.0.1:1/rpc?")
+    argghh.app.App {
+        cfg: move cfg,
+        args: argghh.args.Args {},
+        conf: argghh.pacconf.Conf { db_path: "/db/", architectures: ["x86_64"], repos: [argghh.pacconf.Repo { name: "first" }, argghh.pacconf.Repo { name: "second" }] },
+        out: argghh.term.Out {},
+        cache: "/cache",
+        config_path: "",
+        now: 1_700_000_000,
+        zone: time.TimeZone.utc(),
+        sources: [argghh.pkgrepo.Source { name: "mine", url: "/mine" }],
+    }
+}
+
+priv const COMMANDS: [str; 6] = ["-Su", "-Su ginkgo", "-Su hazel ginkgo", "-S ginkgo", "-S hazel amber", "-S ginkgo --needed hazel cedar"]
+
+/// Runs one install with these answers. Gives back what this pacman noted, and whether the program was content.
+priv fn run_install(mut a: argghh.app.App, command: str, answers: Vec<str>) -> (str, str, bool) needs { std.sys.Host, std.sys.Stdio.CaptureControl, std.tasks.Tasks, argghh.net.C, argghh.net.Curl } fails { argghh.args.Failure } {
+    a.args = argghh.args.parse(command.split(" "))?
+    for x in answers { std.sys.Stdio.Capture.feed_text("$x\n") }
+    let ended = try argghh.sync.install(mut a)
+    (std.sys.Fs.read_text("/surprises") catch { _ => "" }, std.sys.Fs.read_text("/done") catch { _ => "" }, ended.is_ok())
+}
+
+priv fn explain(what: str, command: str) needs { std.sys.Fs, std.sys.Stdio.CaptureControl, std.r#test.Asserts } {
+    let read = [std.sys.Fs.read_text(p) catch { _ => "" } for p in ["/surprises", "/done", "/meddle", "/repos", "/installed"]]
+    std.r#test.fail_msg("$what: $command\n${std.sys.Stdio.Capture.stdout_text() catch { _ => "" }}\n--- ${std.text.join(read, "--- ")}")
+}
+
+test "nothing happens silently that was not on the screen, whatever others do meanwhile" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Machine, std.sys.Env.Test, std.sys.Clock.Test, std.Unsafe, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        provide { argghh.net.C, argghh.net.Curl } {
+            let random = std.tape.fresh(seed)
+            let a = build_machine(mut random, false)?
+            let command = COMMANDS[random.pick(6)].clone()
+            let agrees = random.pick(4) > 0
+            let answers: Vec<str> = ["${random.pick(4) + 1}" for _i in 0..random.pick(3)]
+            answers.push(if agrees { "y" } else { "n" })
+            let (surprises, done, _) = run_install(mut a, command, answers)?
+            if surprises != "" || (!agrees && done.contains("silent")) { explain("not on the screen", command) }
+        }
+    }
+}
+
+test "on a calm machine one yes is enough, and everything asked for is there" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Machine, std.sys.Env.Test, std.sys.Clock.Test, std.Unsafe, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        provide { argghh.net.C, argghh.net.Curl } {
+            let random = std.tape.fresh(seed)
+            let a = build_machine(mut random, true)?
+            let command = ["-S ginkgo", "-S hazel ginkgo", "-Su ginkgo"][random.pick(3)].clone()
+            let (surprises, done, is_content) = run_install(mut a, command, ["y"])?
+            let installed: Vec<str> = ["${p.name}-${p.version}" for p in known("/installed")]
+            if surprises != "" || done == "" || done.contains("asked") || !is_content || !installed.contains("ginkgo-2-1") || (command.contains("hazel") && !installed.contains("hazel-2-1")) { explain("one yes was not enough", command) }
+        }
+    }
+}
+
+test "a plan that removes something makes pacman ask, unless the screen says so" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Machine, std.sys.Env.Test, std.sys.Clock.Test, std.Unsafe, std.tasks.PoolTasks } {
+        let random = std.tape.fresh(seed)
+        let a = build_machine(mut random, false)?
+        std.sys.Fs.write_atomic("/meddle", "")?
+        let installed = known("/installed")
+        let c = Change {}
+        for p in known("/repos") { if random.pick(3) == 0 { takes(mut c, p) } }
+        let is_upgrade = random.bool()
+        let lost = pushed_out(c, installed)
+        if is_upgrade { for old in installed { if c.new.any({ p => p.replaces.contains(old.name) && p.name != old.name }) { lost.push(old.name.clone()) } } }
+        let shown = argghh.app.Captured { code: 0, stdout: std.text.join(["${p.place}/${p.name} ${p.version} 10\n" for p in c.new], ""), stderr: "" }
+        let r = a.open_repos()
+        defer argghh.db.close(move r)
+        let all = a.open_local()?.all()
+        let plan = argghh.approve.preview(a, r, all, shown, is_upgrade, [])
+        assert plan.asks == (lost.len() > 0) && plan.all == ["${p.name}-${p.version}" for p in c.new]
+        // The same with every removal on the screen.
+        for old in lost { for p in c.new { a.swaps.push((old.clone(), p.name.clone())) } }
+        assert !argghh.approve.preview(a, r, all, shown, is_upgrade, plan.all).asks
+    }
+}
