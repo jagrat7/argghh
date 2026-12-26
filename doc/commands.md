@@ -8,6 +8,7 @@
 | `argh remove <package>` | Remove a package, and dependencies nothing else needs | `uninstall` `rm` `delete` `del` `erase` |
 | `argh purge <package>` | The same, and its system settings files | |
 | `argh update` | Upgrade everything | `upgrade` `up` |
+| `argh update <package>` | Upgrade only that package | `upgrade` `up` |
 | `argh outdated` | List upgrades | `updates` |
 | `argh search <words>` | Search by name and description | `find` |
 | `argh info <package>` | Show details | `show` `view` `details` |

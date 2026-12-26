@@ -87,8 +87,11 @@ test "a word that needs a name says so, and one that takes none refuses it" (see
         }
     }
     for word in ["update", "upgrade", "up"] {
-        let named: Option<argghh.args.Args> = try argghh.args.parse([word.clone(), some_name(mut random)])
-        assert !named.is_some()
+        // With a name it is only about that package, and doesn't refresh the databases.
+        let name = some_name(mut random)
+        assert outcome([word.clone(), name.clone()])? == outcome(["-S", "--needed", "--", name.clone()])?
+        let devel: Option<argghh.args.Args> = try argghh.args.parse([word.clone(), name, "--devel"])
+        assert !devel.is_some()
     }
 }
 

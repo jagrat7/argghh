@@ -481,7 +481,7 @@ _pacman_zsh_comp() {
 		'install:Install a package, or a .pkg.tar.zst file'
 		'remove:Remove a package, and dependencies nothing else needs'
 		'purge:Remove a package like remove does, and its system settings files'
-		'update:Upgrade everything'
+		'update:Upgrade everything, or only the packages you name'
 		'outdated:List packages that have an upgrade'
 		'search:Search by name and description'
 		'info:Show a package'\''s details'
@@ -509,7 +509,7 @@ _pacman_zsh_comp() {
 			build|make) _files -/; return ;;
 			owner|owns) _files; return ;;
 			help) commands+=('flags:Show every flag and setting'); _describe -t commands 'argh command' commands; return ;;
-			update|upgrade|up) [[ $words[CURRENT-1] == --ignore ]] && _pacman_completions_installed_packages; return ;;
+			update|upgrade|up) _pacman_completions_installed_packages; return ;;
 			outdated|updates|search|find|autoremove|prune|orphans|clean|cleanup|autoclean|news|stats|statistics|config|settings) return ;;
 		esac
 	else

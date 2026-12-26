@@ -37,7 +37,7 @@ complete -c $progname -f
 complete -c $progname -n __fish_is_first_token -a install -d 'Install a package, or a .pkg.tar.zst file'
 complete -c $progname -n __fish_is_first_token -a remove -d 'Remove a package, and dependencies nothing else needs'
 complete -c $progname -n __fish_is_first_token -a purge -d 'Remove a package like remove does, and its system settings files'
-complete -c $progname -n __fish_is_first_token -a update -d 'Upgrade everything'
+complete -c $progname -n __fish_is_first_token -a update -d 'Upgrade everything, or only the packages you name'
 complete -c $progname -n __fish_is_first_token -a outdated -d 'List packages that have an upgrade'
 complete -c $progname -n __fish_is_first_token -a search -d 'Search by name and description'
 complete -c $progname -n __fish_is_first_token -a info -d 'Show a package\'s details'
@@ -53,7 +53,7 @@ complete -c $progname -n __fish_is_first_token -a stats -d 'Show statistics abou
 complete -c $progname -n __fish_is_first_token -a config -d 'Print the settings in use'
 complete -c $progname -n __fish_is_first_token -a help -d 'Show help'
 complete -c $progname -n '__fish_seen_subcommand_from install add i get info show view details source src pkgbuild' -xa "$listall"
-complete -c $progname -n '__fish_seen_subcommand_from remove uninstall rm delete del erase purge files contents list ls installed' -xa "$listinstalled"
+complete -c $progname -n '__fish_seen_subcommand_from remove uninstall rm delete del erase purge update upgrade up files contents list ls installed' -xa "$listinstalled"
 complete -c $progname -n '__fish_seen_subcommand_from build make' -xa "(__fish_complete_directories)"
 complete -c $progname -n '__fish_seen_subcommand_from owner owns install add i get' -F
 complete -c $progname -n '__fish_seen_subcommand_from help' -xa "install remove purge update outdated search info list files owner autoremove clean build source news stats config flags"

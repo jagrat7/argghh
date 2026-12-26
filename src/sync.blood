@@ -70,6 +70,12 @@ priv fn install_with(mut a: argghh.app.App, move lookup: argghh.aur.Lookup) need
     let r = a.open_repos_checked()?
     defer argghh.db.close(move r)
     let l = a.open_local()?
+    if a.args.command == "update" {
+        for t in a.args.targets {
+            let name = argghh.dep.parse(argghh.dep.split_repo(t).1).name
+            if !l.has(name) { fail argghh.app.stop("$name is not installed, to install it run: argh install $t") }
+        }
+    }
     let s = resolver(mut a, l, move lookup, refresh, a.args.has("d nodeps"))?
     if a.cfg.text("rebuild") == "tree" { s.rebuild_tree(mut a, r)? }
     s.add_targets(mut a, r, a.args.targets.clone())?

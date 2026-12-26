@@ -20,7 +20,7 @@ pub fn list() -> Vec<Command> {
         Command { names: "install add i get", flags: "-S", needs: "<package>", what: "Install a package, or a .pkg.tar.zst file", options: "    --needed         Skip packages that are already up to date\n    --rebuild        Build an AUR package again\n    --asdeps         Mark it as a dependency\n    --downloadonly   Download it, but don't install it\n" },
         Command { names: "remove uninstall rm delete del erase", flags: "-Rs", needs: "<package>", what: "Remove a package, and dependencies nothing else needs", options: "    --nosave         Delete its system settings files too\n    --cascade        Also remove packages that need it\n" },
         Command { names: "purge", flags: "-Rns", needs: "<package>", what: "Remove a package like remove does, and its system settings files" },
-        Command { names: "update upgrade up", flags: "-Syu", what: "Upgrade everything", options: "    --ignore <name>  Leave a package out\n    --devel          Check -git packages for new commits\n" },
+        Command { names: "update upgrade up", flags: "-Syu", what: "Upgrade everything, or only the packages you name", options: "    --ignore <name>  Leave a package out\n    --devel          Check -git packages for new commits\n" },
         Command { names: "outdated updates", flags: "-Qu", what: "List packages that have an upgrade", options: "    --devel          Check -git packages for new commits\n" },
         Command { names: "search find", flags: "-Ss", needs: "<words>", what: "Search by name and description", options: "    --quiet          Print names only\n" },
         Command { names: "info show view details", flags: "-Si", needs: "<package>", what: "Show a package's details" },
@@ -135,8 +135,11 @@ pub fn translate(words: Vec<str>) -> Option<(str, Vec<str>)> fails { argghh.args
     }
     if skip { fail argghh.args.Failure { message: "'${rest[rest.len() - 1]}' needs a value" } }
     if c.needs != "" && targets.len() == 0 && !piped { fail argghh.args.Failure { message: "'argh $name' needs a ${c.needs[1..c.needs.len() - 1]}, like this: argh $word ${c.needs}\nto search for the word, run: argh search $word" } }
-    if name == "update" && targets.len() > 0 {
-        fail argghh.args.Failure { message: "Arch packages are upgraded together: run 'argh update' without names, or 'argh install ${targets[0]}' for that package" }
+    if name == "update" && (targets.len() > 0 || piped) {
+        if rest.contains("--devel") { fail argghh.args.Failure { message: "--devel checks all -git packages: run 'argh $word --devel', or 'argh install --rebuild <package>' for one of them" } }
+        // Without a refresh: new databases and only some of the packages is what breaks an Arch system.
+        flags = "-S"
+        rest.push("--needed")
     }
     if name == "install" {
         let files: u64 = 0

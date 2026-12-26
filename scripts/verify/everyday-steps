@@ -85,6 +85,21 @@ asks 1 "upgrading two AUR packages takes one question" argh -Su
 check "both are new" bash -c 'test "$(pacman -Q yay-bin downgrade | grep -vc " 0.1-1")" = 2'
 as argh -R --noconfirm yay-bin
 
+echo "STEP upgrading only one package"
+old yay-bin downgrade cowsay
+pacman -D --asdeps downgrade >/dev/null 2>&1
+version() { pacman -Q "$1" | cut -d' ' -f2; }
+asks 1 "argh upgrade with a name takes one question" argh upgrade downgrade
+check "it upgrades that package and no other" test "$([ "$(version downgrade)" != 0.1-1 ] && echo new) $(version yay-bin) $(version cowsay)" = "new 0.1-1 0.1-1"
+check "a dependency stays one" reason downgrade dependency
+asks 1 "it works for a repository package" argh upgrade cowsay
+check "and upgrades it" test "$(version cowsay)" != 0.1-1
+asks 0 "what is up to date is left alone" argh upgrade downgrade; cp /tmp/check /tmp/shown
+check "and says so" grep -q "is up to date" /tmp/shown
+check "what isn't installed is refused" bash -c '! runuser -u tester -- env HOME=/home/tester argh upgrade --yes lolcat'
+check "and not installed" gone lolcat
+pacman -D --asexplicit downgrade >/dev/null 2>&1; pacman -R --noconfirm yay-bin cowsay >/dev/null
+
 echo "STEP running with sudo"
 pkg plain 1 'package() { :; }'
 as sudo argh -Bi --noconfirm /home/tester/p/plain </dev/null >/dev/null 2>&1

@@ -32,8 +32,11 @@ Remove a package, and dependencies nothing else needs. Same as \-Rs. Also called
 .B purge <package>
 Remove a package like remove does, and its system settings files. Same as \-Rns.
 .TP
-.B update
-Upgrade everything. Same as \-Syu. Also called upgrade or up.
+.B update [package]
+Upgrade everything. Same as \-Syu. Also called upgrade or up. With names it
+upgrades only those, and only if they are installed. Same as \-S \-\-needed. It
+does not refresh the repository databases then, because upgrading part of a system
+to newer databases can break it.
 .TP
 .B outdated
 List packages that have an upgrade. Same as \-Qu. Also called updates.

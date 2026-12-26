@@ -69,7 +69,7 @@ _argh() {
     build | make) _filedir -d; return ;;
     owner | owns) _filedir; return ;;
     help) COMPREPLY=($(compgen -W "$commands flags" -- "$cur")); return ;;
-    update | upgrade | up) [[ $prev == --ignore ]] && _pacman_pkg Qq; return ;;
+    update | upgrade | up) _pacman_pkg Qq; return ;;
     outdated | updates | search | find | autoremove | prune | orphans | clean | cleanup | autoclean | news | stats | statistics | config | settings) return ;;
     esac
   else
