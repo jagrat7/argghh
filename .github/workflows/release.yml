@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed git clang curl python
+        run: pacman -Syu --noconfirm --needed git clang curl python just
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -29,7 +29,7 @@ jobs:
         run: |
           useradd -m builder
           chown -R builder .
-          runuser -u builder -- env HOME=/home/builder PATH="$PATH" make build package
+          runuser -u builder -- env HOME=/home/builder PATH="$PATH" just build package
       - name: Install it
         run: bash scripts/verify/package-steps
       # GitHub renames files that start with a dot.

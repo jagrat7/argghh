@@ -52,7 +52,7 @@ Read-only. It prints the versions, whether the build is newer than the sources, 
 | `scripts/verify/fuzz [SECONDS] [WORD]` | No input breaks a parser or a property | |
 | `scripts/verify/sanitize` | Memory, threads and undefined behavior in native code | |
 
-`make verify-quick` runs these last ones except `fuzz`, which is `make fuzz`. CI runs both and the two container scripts on every pull request, each on its own machine, to stay under three minutes. Each command is in `scripts/verify/`. `install` and `menus` replace `sudo`, `pacman`, `makepkg` and `gpg` with `shims/record`, which writes down its arguments and does nothing else, and they run in a temporary home folder. They still clone from the AUR, and use `--review menus`, because yay has nothing to compare the single question with.
+`just verify-quick` runs these last ones except `fuzz`, which is `just fuzz`. CI runs both and the two container scripts on every pull request, each on its own machine, to stay under three minutes. Each command is in `scripts/verify/`. `install` and `menus` replace `sudo`, `pacman`, `makepkg` and `gpg` with `shims/record`, which writes down its arguments and does nothing else, and they run in a temporary home folder. They still clone from the AUR, and use `--review menus`, because yay has nothing to compare the single question with.
 
 **Never test an install by running `build/argh -S` on the host.** Use `install` or `container-test`.
 

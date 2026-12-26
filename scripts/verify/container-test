@@ -1,7 +1,7 @@
 #!/bin/bash
 # Real installs in disposable Arch containers: argghh builds and installs packages, and pacman confirms them.
 # usage: container-test [STEPS..]    everyday-steps and surprise-steps, side by side. Needs podman and build/argh. Nothing on
-# this machine changes. package-steps installs what `make package` made instead.
+# this machine changes. package-steps installs what `just package` made instead.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$root/build/verify"

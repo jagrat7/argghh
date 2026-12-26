@@ -8,7 +8,7 @@ out=build/aur
 rm -rf "$out" "build/$name"
 mkdir -p "$out"
 
-make -s install DESTDIR="build/$name" PREFIX=/usr
+just -q install "build/$name/usr"
 install -Dm644 packaging/LICENSE.blood "build/$name/usr/share/licenses/argghh-bin/LICENSE.blood"
 # The same program always gives the same archive, so its checksum can be compared.
 tar -C build --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -c "$name" |

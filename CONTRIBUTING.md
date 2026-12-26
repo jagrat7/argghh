@@ -1,13 +1,13 @@
 # Contributing
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.22 and Clang 16 or newer, then:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.22, Clang 16 or newer and [just](https://just.systems), then:
 
 ```sh
-make build    # build/argh
-make test     # type check and unit tests
-make verify-quick   # broken input, failing servers, full disks, killed runs and sanitizers
-make fuzz     # random input, a few seconds per rule
-make verify   # compare with yay and pacman, changes nothing on your system
+just build    # build/argh
+just test     # type check and unit tests
+just verify-quick   # broken input, failing servers, full disks, killed runs and sanitizers
+just fuzz     # random input, a few seconds per rule
+just verify   # compare with yay and pacman, changes nothing on your system
 ```
 
 `scripts/verify/container-test` installs real packages in a throwaway Arch container. It needs podman.
@@ -27,4 +27,4 @@ curl -fL "$release/PKGBUILD" -o PKGBUILD "$release/SRCINFO" -o .SRCINFO
 git add PKGBUILD .SRCINFO && git commit -m "Update to the latest release" && git push origin HEAD:master
 ```
 
-To try the package first, run `make build package` and `scripts/verify/container-test package-steps`.
+To try the package first, run `just build package` and `scripts/verify/container-test package-steps`.

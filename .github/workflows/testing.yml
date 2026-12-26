@@ -19,15 +19,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: tests, run: make test verify-quick, as: builder }
-          - { name: fuzz, run: make fuzz, as: builder }
-          - { name: everyday installs, run: "make build && scripts/verify/argghh-verify repos && install -m755 build/argh /usr/bin/argh && bash scripts/verify/everyday-steps", as: root }
-          - { name: surprises, run: "make build && install -m755 build/argh /usr/bin/argh && bash scripts/verify/surprise-steps", as: root }
-          - { name: AUR package, run: "make build && chown -R builder . && runuser -u builder -- make package && bash scripts/verify/package-steps", as: root }
+          - { name: tests, run: just test verify-quick, as: builder }
+          - { name: fuzz, run: just fuzz, as: builder }
+          - { name: everyday installs, run: "just build && scripts/verify/argghh-verify repos && install -m755 build/argh /usr/bin/argh && bash scripts/verify/everyday-steps", as: root }
+          - { name: surprises, run: "just build && install -m755 build/argh /usr/bin/argh && bash scripts/verify/surprise-steps", as: root }
+          - { name: AUR package, run: "just build && chown -R builder . && runuser -u builder -- just package && bash scripts/verify/package-steps", as: root }
     steps:
       - name: Install tools
         run: |
-          pacman -Syu --noconfirm --needed git clang curl python util-linux
+          pacman -Syu --noconfirm --needed git clang curl python just util-linux
           echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
           locale-gen
       - uses: actions/checkout@v4
