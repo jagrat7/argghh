@@ -1,0 +1,27 @@
+{
+  "name": "argghh",
+  "tagline": "an AUR helper, rewritten in Blood",
+  "benchmark": {
+    "what": "package details",
+    "runs": 30,
+    "unit": "ms",
+    "source": "bench/2026-12-24.json on blood-rewrite (ed16227), Package details, median of each program's runs",
+    "rows": [
+      {
+        "id": "yay",
+        "command": "yay -Si firefox",
+        "value": 331.55
+      },
+      {
+        "id": "paru",
+        "command": "paru -Si firefox",
+        "value": 160.17
+      },
+      {
+        "id": "argghh",
+        "command": "argh info firefox",
+        "value": 1.83
+      }
+    ]
+  }
+}
