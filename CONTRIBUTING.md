@@ -33,15 +33,12 @@ just verify   # compare with yay and pacman, changes nothing on your system
 
 ## Releasing
 
-1. Raise the version in `package.blood` and `src/app.blood`, and merge that.
-2. Push a tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) builds argghh, tests its package in a clean Arch container and publishes the GitHub release.
-3. Copy the release's `PKGBUILD` and `SRCINFO` into a clone of the AUR package, and push it:
+1. Open [Release](https://github.com/jagrat7/argghh/actions/workflows/release.yml), press **Run workflow**, and pick patch, minor or major.
+2. When it asks, approve the AUR part.
 
-```sh
-git clone ssh://aur@aur.archlinux.org/argghh-bin.git && cd argghh-bin
-release=https://github.com/jagrat7/argghh/releases/latest/download
-curl -fL "$release/PKGBUILD" -o PKGBUILD "$release/SRCINFO" -o .SRCINFO
-git add PKGBUILD .SRCINFO && git commit -m "Update to the latest release" && git push origin HEAD:master
-```
+It runs every check, builds the package and tests it in a clean Arch container. Then it publishes the GitHub release, puts the new version on `main` and updates [`argghh-bin`](https://aur.archlinux.org/packages/argghh-bin).
 
-To try the package first, run `just build package` and `scripts/verify/container-test package-steps`.
+- **It failed halfway:** re-run the failed jobs. It continues where it stopped.
+- **Only the AUR part is missing:** run [Publish to the AUR](https://github.com/jagrat7/argghh/actions/workflows/publish-aur.yml) with the released version.
+- **To rehearse:** run Release from another branch. It builds and tests, and publishes nothing.
+- **To try the package here:** run `just build package` and `scripts/verify/container-test package-steps`.

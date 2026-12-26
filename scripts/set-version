@@ -1,0 +1,21 @@
+#!/bin/bash
+# Raises argghh's version in the source and prints the new one.
+# usage: set-version patch|minor|major|X.Y.Z
+set -euo pipefail
+cd "$(dirname "$0")/.."
+now=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/app.blood)
+IFS=. read -r major minor patch <<<"$now"
+case ${1-} in
+  patch) new=$major.$minor.$((patch + 1)) ;;
+  minor) new=$major.$((minor + 1)).0 ;;
+  major) new=$((major + 1)).0.0 ;;
+  *) new=${1-} new=${new#v} ;;
+esac
+number='(0|[1-9][0-9]*)'
+[[ $new =~ ^$number\.$number\.$number$ ]] || { echo "set-version: '$new' is not a version like 1.2.3" >&2 && exit 1; }
+[ "$new" != "$now" ] && [ "$(printf '%s\n' "$now" "$new" | sort -V | tail -1)" = "$new" ] ||
+  { echo "set-version: $new is not newer than $now" >&2 && exit 1; }
+sed -i "s/^pub const VERSION: str = .*/pub const VERSION: str = \"$new\"/" src/app.blood
+sed -i "s/^    version: \"$now\"$/    version: \"$new\"/" package.blood
+grep -qxF "    version: \"$new\"" package.blood || { echo "set-version: package.blood didn't have $now" >&2 && exit 1; }
+echo "$new"

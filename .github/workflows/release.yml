@@ -1,29 +1,60 @@
 name: Release
+run-name: Release ${{ inputs.version || inputs.bump }}
 
+# Actions > Release > Run workflow. On another branch than main it builds and tests, and publishes nothing.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Part of the version to raise
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Or an exact version, such as 1.0.0
+        type: string
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  checks:
+    uses: ./.github/workflows/testing.yml
+
   package:
+    name: Build and test the package
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Install tools
         run: pacman -Syu --noconfirm --needed git clang curl python just
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: The tag is the version in the source
+      - name: Pick the version
+        id: version
+        shell: bash
+        env:
+          WANTED: ${{ inputs.version || inputs.bump }}
         run: |
-          grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/app.blood
+          version=$(scripts/set-version "$WANTED")
+          git config --global --add safe.directory "$PWD"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "::error::v$version is already released. If that run failed halfway, re-run its failed jobs."
+            exit 1
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
       - name: Install Blood 0.0.22
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          curl -fsSLO --retry 5 https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
           sh install.sh --version 0.0.22 --root /opt/blood
           echo /opt/blood/bin >> "$GITHUB_PATH"
       - name: Build the package
@@ -35,22 +66,41 @@ jobs:
         run: bash scripts/verify/package-steps
       # GitHub renames files that start with a dot.
       - run: mv build/aur/.SRCINFO build/aur/SRCINFO
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: build/aur
           if-no-files-found: error
 
-  publish:
-    needs: package
+  release:
+    name: GitHub release
+    needs: [checks, package]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
         with:
           name: release
-          path: release
-      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          path: build/release
+      - name: Publish it
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          scripts/publish-release "$VERSION" build/release
+
+  aur:
+    name: AUR
+    needs: [package, release]
+    uses: ./.github/workflows/publish-aur.yml
+    with:
+      version: ${{ needs.package.outputs.version }}
+    secrets: inherit

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Publishes the files in FOLDER as the release of VERSION, and puts that version on main. The release workflow runs it, in a
+# full checkout of the commit it built. When it fails halfway, run it again: it continues where it stopped, and never replaces
+# files that are already published, because their checksum is in the AUR.
+# usage: publish-release VERSION FOLDER
+set -euo pipefail
+version=$1 folder=$(realpath "$2") tag=v$1
+cd "$(dirname "$0")/.."
+
+if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  scripts/set-version "$version" >/dev/null
+  git commit -qam "chore: release $tag"
+  git tag -a "$tag" -m "argghh $version"
+  git push -q origin "$tag"
+fi
+
+draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+if [ "$draft" != false ]; then
+  # An upload that was cut short leaves a draft behind.
+  [ "$draft" != true ] || gh release delete "$tag" --yes
+  gh release create "$tag" "$folder"/* --verify-tag --title "$tag" --generate-notes
+fi
+
+# main may have moved on during the build. Without that it simply moves forward to the tagged commit.
+git fetch -q origin main
+if ! git show FETCH_HEAD:src/app.blood | grep -qxF "pub const VERSION: str = \"$version\""; then
+  git checkout -q --detach FETCH_HEAD
+  git cherry-pick --ff "$tag^{commit}"
+  git push -q origin HEAD:refs/heads/main
+fi

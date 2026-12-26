@@ -1,0 +1,55 @@
+name: Publish to the AUR
+run-name: Publish ${{ inputs.version }} to the AUR
+
+# The release workflow runs this. By hand, it sends a version that is already released, for when that part failed.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A version that is released on GitHub, such as 0.1.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish argghh-bin
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 10
+    # Holds AUR_SSH_PRIVATE_KEY, waits for approval and only runs from main.
+    environment: aur
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git openssh curl
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish it
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ inputs.version }}
+          RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/v${{ inputs.version }}
+        run: |
+          test -n "$AUR_SSH_PRIVATE_KEY"
+          useradd -m builder
+          install -d -m700 /home/builder/.ssh /home/builder/release
+          (umask 077 && printf '%s\n' "$AUR_SSH_PRIVATE_KEY" >/home/builder/.ssh/id_ed25519)
+          # The key whose fingerprint is on the front page of aur.archlinux.org.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' >/home/builder/.ssh/known_hosts
+          curl -fsSL --retry 5 "$RELEASE/PKGBUILD" -o /home/builder/release/PKGBUILD
+          curl -fsSL --retry 5 "$RELEASE/SRCINFO" -o /home/builder/release/.SRCINFO
+          cp scripts/publish-aur /home/builder/
+          chown -R builder:builder /home/builder
+          runuser -u builder -- env -u AUR_SSH_PRIVATE_KEY -C /home/builder HOME=/home/builder \
+            GIT_AUTHOR_NAME=jagrat7 GIT_AUTHOR_EMAIL=46803744+jagrat7@users.noreply.github.com \
+            GIT_COMMITTER_NAME=jagrat7 GIT_COMMITTER_EMAIL=46803744+jagrat7@users.noreply.github.com \
+            ./publish-aur "$VERSION" release
