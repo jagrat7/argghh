@@ -1,6 +1,6 @@
 Package {
     name: "argghh"
-    version: "0.1.0"
+    version: "0.1.2"
     entry: "argghh.main"
     src: "src"
     toolchain: "0.0.24"
