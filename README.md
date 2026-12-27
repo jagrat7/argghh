@@ -17,7 +17,23 @@ argh info <pkg>      # show details
 ```
 
 See [all commands](doc/commands.md), or run `argh help`. pacman's and yay's flags still work, so `argh -Syu` does what you expect.
+## Install
 
+argghh is on the AUR as [`argghh-bin`](https://aur.archlinux.org/packages/argghh-bin), for x86-64. With an AUR helper:
+
+```sh
+yay -S argghh-bin
+```
+
+Without one:
+
+```sh
+sudo pacman -S --needed git base-devel
+git clone https://aur.archlinux.org/argghh-bin.git && cd argghh-bin
+makepkg -si
+```
+
+After that, argh upgrades itself with everything else. You can also [build it from source](CONTRIBUTING.md#build-from-source).
 ## One question
 
 <p align="center">
@@ -44,23 +60,7 @@ Packages, build files, conflicts and PGP keys are all on one screen, and you ans
 
 The build itself takes as long as ever. [All the timings, and why it is faster](doc/speed.md).
 
-## Install
 
-argghh is on the AUR as [`argghh-bin`](https://aur.archlinux.org/packages/argghh-bin), for x86-64. With an AUR helper:
-
-```sh
-yay -S argghh-bin
-```
-
-Without one:
-
-```sh
-sudo pacman -S --needed git base-devel
-git clone https://aur.archlinux.org/argghh-bin.git && cd argghh-bin
-makepkg -si
-```
-
-After that, argh upgrades itself with everything else. You can also [build it from source](CONTRIBUTING.md#build-from-source).
 
 ## Coming from yay
 
