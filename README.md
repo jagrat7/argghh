@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-An AUR helper for Arch Linux, written in [Blood](https://github.com/anomalyco/blood). It is a port of [yay](https://github.com/Jguer/yay) that asks one question and starts building about twice as soon.
+An AUR helper for Arch Linux, written in [Blood](https://github.com/anomalyco/blood).
 
 ```sh
 argh                 # upgrade everything
