@@ -180,22 +180,31 @@ pub fn App.pacman_now(mut a: App, args: argghh.args.Args, noconfirm: bool) -> u8
 }
 
 /// Gets everything that takes time out of the way before a last look at the databases: another pacman that is running,
-/// and sudo asking for the password. `pacman -T` does nothing, and also works when sudo's rules only allow pacman.
+/// and sudo asking for the password.
 pub fn App.get_ready(mut a: App) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
-    let program = a.cfg.text("sudobin").split("/")
-    if !is_root() && program[program.len() - 1] == "sudo" && !a.sudo_forgets {
-        let ask: Vec<str> = [a.cfg.text("sudobin")]
-        ask.append_move(words(a.cfg.text("sudoflags")))
-        let quiet = ask.clone()
-        quiet.append_move(["-n", a.cfg.text("pacmanbin"), "-T"])
-        ask.append_move([a.cfg.text("pacmanbin"), "-T"])
-        if capture(quiet, "").code != 0 {
-            if a.show(ask, "") != 0 { fail stop("sudo did not let argh run pacman, so nothing was changed") }
-            // Some set sudo up to ask every time. Once too often is enough.
-            a.sudo_forgets = capture(quiet, "").code != 0
-        }
-    }
+    a.unlock_sudo()?
     a.wait_for_lock()
+}
+
+/// Has sudo ask for the password now, unless it still remembers it. `pacman -T` does nothing, and also works when sudo's
+/// rules only allow pacman.
+pub fn App.unlock_sudo(mut a: App) needs { std.sys.Host } fails { Stop } {
+    if is_root() || !a.uses_sudo() || a.sudo_forgets { return }
+    let ask: Vec<str> = [a.cfg.text("sudobin")]
+    ask.append_move(words(a.cfg.text("sudoflags")))
+    let quiet = ask.clone()
+    quiet.append_move(["-n", a.cfg.text("pacmanbin"), "-T"])
+    ask.append_move([a.cfg.text("pacmanbin"), "-T"])
+    if capture(quiet, "").code == 0 { return }
+    if a.show(ask, "") != 0 { fail stop("sudo did not let argh run pacman, so nothing was changed") }
+    // Some set sudo up to ask every time. Once too often is enough.
+    a.sudo_forgets = capture(quiet, "").code != 0
+}
+
+/// Whether root rights come from sudo itself, and not from something like doas.
+priv fn App.uses_sudo(a: App) -> bool {
+    let program = a.cfg.text("sudobin").split("/")
+    program[program.len() - 1] == "sudo"
 }
 
 /// Hands the whole run over to pacman. Its exit status becomes ours.
@@ -232,14 +241,24 @@ pub fn App.as_user(a: App, argv: Vec<str>, dir: str) -> Vec<str> {
 
 pub fn App.vcs_path(a: App) -> str { std.path.join(a.cache, "vcs.json") }
 
-/// Renews the sudo timestamp every four minutes until this program ends or `stop_sudo_loop` is called.
+/// With `--sudoloop`, asks for the password before anything else and renews it for the whole run.
 pub fn App.start_sudo_loop(mut a: App) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
     if !a.cfg.on("sudoloop") || is_root() || !a.args.needs_root(a.cfg.mode) { return .None }
-    let sudo = a.cfg.text("sudobin")
-    if a.show([sudo.clone(), "-v"], "") != 0 { return .None }
-    let script = "while kill -0 \"$$1\" 2>/dev/null; do sleep 240; \"$$2\" -n -v; done"
+    if a.show([a.cfg.text("sudobin"), "-v"], "") != 0 { return .None }
+    a.renew_sudo()
+}
+
+/// Keeps sudo from forgetting the password during a long build, unless `--sudoloop` already does.
+pub fn App.keep_sudo(a: App) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if a.cfg.on("sudoloop") || is_root() || !a.uses_sudo() || a.sudo_forgets || !std.sys.allows_native_spawn() { return .None }
+    a.renew_sudo()
+}
+
+/// Renews the sudo timestamp every four minutes until this program ends or `stop_sudo_loop` is called.
+priv fn App.renew_sudo(a: App) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let script = "while sleep 240 && kill -0 \"$$1\" 2>/dev/null; do \"$$2\" -n -v; done"
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }
-    let child = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", script, "sh", "${std.sys.Process.pid()}", sudo]), options) catch {
+    let child = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", script, "sh", "${std.sys.Process.pid()}", a.cfg.text("sudobin")]), options) catch {
         std.sys.IoError { .. } => return .None
     }
     .Some(move child)

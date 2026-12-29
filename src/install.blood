@@ -652,6 +652,11 @@ pub fn run(mut a: argghh.app.App, r: argghh.db.Repos, l: argghh.db.Local, instal
 /// Builds and installs what the user agreed to.
 priv fn carry_out(mut a: argghh.app.App, mut job: Job, approval: argghh.approve.Approval, l: argghh.db.Local, installed: Vec<argghh.db.Installed>, foreign: Vec<str>, layers: Vec<Vec<argghh.graph.Named>>, infos: Vec<argghh.srcinfo.Srcinfo>, keys: Vec<(str, str)>) needs { std.sys.Host, std.tasks.Tasks, argghh.net.C } fails { argghh.app.Stop } {
     let once = a.asks_once()
+    // A build can take an hour, and nobody should have to come back for the password.
+    let needs_root = job.builds.len() > 0 && (job.install_built || layers.any({ x => x.any({ n => n.info.source == .Sync }) }))
+    if needs_root { a.unlock_sudo()? }
+    let renewing = if needs_root { a.keep_sudo() } else { Option<std.sys.IoChild>.None }
+    defer argghh.app.stop_sudo_loop(move renewing)
     check_pins(a, mut job, job.builds.clone())?
     fetch_sources(mut a, job.builds)
     if argghh.script.handles(mut a, "AURPostDownload") {

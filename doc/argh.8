@@ -552,8 +552,9 @@ separated list that is quoted by the shell.
 
 .TP
 .B \-\-sudoloop
-Loop sudo calls in the background to prevent sudo from timing out during long
-builds.
+Ask for the sudo password before anything else, and loop sudo calls in the
+background for the whole run. Without it, Argh asks once you agreed to the
+install, before building, and loops only until the install is done.
 
 .SH EXAMPLES
 .TP

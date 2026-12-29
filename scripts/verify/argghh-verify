@@ -127,11 +127,16 @@ def interact(argv, env, cwd, answers):
     return {"argv": [str(a) for a in argv], "code": code, "out": seen, "err": "", "unanswered": [a[0] for a in answers], "stalled": code == -9}
 
 
+def compared(commands):
+    # `pacman -T` is argh asking for the password before the build. yay asks after it.
+    return [c for c in commands if not c.startswith("gpg") and not (c.startswith("sudo ") and "-T" in c.split())]
+
+
 def compare_menu(name):
     case, answers = MENUS[name]
     ours, a = simulate(BIN, case, MENU_STYLE, answers=answers)
     theirs, b = simulate(YAY, case, answers=answers)
-    a, b = ([c for c in x if not c.startswith("gpg")] for x in (a, b))
+    a, b = compared(a), compared(b)
     asked = not any(r["unanswered"] or r["stalled"] for r in (ours, theirs))
     same = a == b and asked and (ours["code"] == 0) == (theirs["code"] == 0)
     diff = list(difflib.unified_diff(b, a, "yay", "argghh", lineterm="", n=0)) + ([] if asked else [f"{n}: never asked {r['unanswered']}, stalled {r['stalled']}" for n, r in (("argghh", ours), ("yay", theirs))])
@@ -168,8 +173,7 @@ def simulate(binary, case, extra=(), answers=None):
 def compare_install(name):
     ours, a = simulate(BIN, INSTALL[name], MENU_STYLE)
     theirs, b = simulate(YAY, INSTALL[name])
-    keep = lambda list_: [c for c in list_ if not c.startswith("gpg")]
-    a, b = keep(a), keep(b)
+    a, b = compared(a), compared(b)
     verdict = "same" if a == b else "DIFFERENT"
     if (ours["code"] == 0) != (theirs["code"] == 0):
         verdict = f"DIFFERENT exit status {ours['code']} and {theirs['code']}"

@@ -141,7 +141,7 @@ as argh -Rns --noconfirm figlet >/dev/null 2>&1
 
 echo "STEP sudo with a password"
 echo 'tester:right' | chpasswd; echo 'tester ALL=(ALL) ALL' >/etc/sudoers.d/tester
-typed() { as env EXIT="$1" python3 - "$2" argh -Bi /home/tester/p/built <<'P'
+typed() { as env EXIT="$1" PATH="${4:-}$PATH" python3 - "$2" argh -Bi "/home/tester/p/${3:-built}" <<'P'
 import os, pty, select, sys, time
 pid, fd = pty.fork()
 if pid == 0: os.execvp(sys.argv[2], sys.argv[2:])
@@ -166,5 +166,15 @@ faillock --user tester --reset # three wrong passwords lock the account for ten 
 typed 0 right >/tmp/right 2>&1
 check "the right one is asked for once" grep -q 'passwords typed: 1, exit 0' /tmp/right
 check "and installs the package" pacman -Q built
+check "before anything is built" awk '/password for/ { typed = 1 } /Making package/ && !typed { early = 1 } END { exit !typed || early }' /tmp/right
+pacman -R --noconfirm built >/dev/null 2>&1
+# Sudo forgets after three seconds here, the build takes eight, and argh renews every second instead of every four minutes.
+echo 'Defaults timestamp_timeout=0.05' >>/etc/sudoers.d/tester
+mkdir -p /tmp/quick && printf '#!/bin/sh\n[ "$1" != 240 ] || set -- 1\nexec /usr/bin/sleep "$@"\n' >/tmp/quick/sleep && chmod 755 /tmp/quick /tmp/quick/sleep
+pkg slow 1 'build() { /usr/bin/sleep 8; }; package() { :; }'
+as sudo -K
+typed 0 right slow /tmp/quick: >/tmp/slow 2>&1
+check "a build that outlasts sudo's memory still asks once" grep -q 'passwords typed: 1, exit 0' /tmp/slow
+check "and nothing renews it after the install" bash -c '! pgrep -u tester -f "sleep 240"'
 echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
 finish
