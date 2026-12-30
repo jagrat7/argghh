@@ -12,6 +12,7 @@ argh                 # upgrade everything
 argh <words>         # search, then pick
 argh install <pkg>   # repos or the AUR
 argh remove <pkg>    # and unneeded deps
+argh update <pkg>    # upgrade only that package
 argh outdated        # list upgrades
 argh info <pkg>      # show details
 ```
@@ -43,7 +44,11 @@ After that, argh upgrades itself with everything else. You can also [build it fr
   </picture>
 </p>
 
-Packages, build files, conflicts and PGP keys are all on one screen, and you answer once. Escape or Ctrl+C stops. argghh asks something else only when it can't know the answer:
+Packages, build files, conflicts and PGP keys are all on one screen, and you answer once. Escape or Ctrl+C stops. Long build files are summed up, and `d` shows them. In an upgrade, a number skips that package. If an install would remove a package, or a package doesn't list your architecture, Enter stops and you have to type `y`.
+
+When sudo needs a password, argh asks right after you accept the plan, before building, and renews it until the install is done.
+
+argghh asks something else only when it can't know the answer:
 
 - which package you meant, when several provide the name you typed
 - which AUR package to trust for a dependency
