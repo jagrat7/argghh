@@ -1,0 +1,12 @@
+{
+  "type": "cli",
+  "title": "argghh",
+  "description": "Arch Linux AUR helper written in Blood that keeps yay's flags, confirms everything on one screen, and starts AUR builds nearly twice as fast.",
+  "summary": "Installs [Arch Linux packages](package) with [one confirmation screen](list-checks) and starts AUR builds [nearly twice as fast](lightning) as yay.",
+  "tags": [
+    "Blood",
+    "Arch Linux",
+    "Lua"
+  ],
+  "image": "doc/images/logo-dark.png"
+}
